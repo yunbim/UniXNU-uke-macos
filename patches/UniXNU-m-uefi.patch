@@ -1,0 +1,1956 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+index e3a1220..8296698 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -590,6 +590,42 @@ UniXNUUiDrawStatus (
+   IN CONST CHAR16  *Text
+   );
+ 
++/**
++  Fill the screen with a full-page diagnostic banner: a title and up to four
++  lines, each rendered as large as fits the screen.  Used by the UKE power
++  diagnostic so a result cannot be missed even if the menu footer scrolls or
++  the firmware resets right after.
++**/
++VOID
++UniXNUUiShowBanner (
++  IN UNIXNU_UI         *Ui,
++  IN CONST CHAR16  *Title,
++  IN CONST CHAR16  *Line1,
++  IN CONST CHAR16  *Line2,
++  IN CONST CHAR16  *Line3,
++  IN CONST CHAR16  *Line4
++  );
++
++/**
++  Full-screen charging page shown when booted by charger insertion.
++**/
++VOID
++EFIAPI
++UniXNUUiShowCharger (
++  IN UNIXNU_UI      *Ui,
++  IN CONST CHAR16   *Line1,
++  IN CONST CHAR16   *Line2
++  );
++
++/**
++  Blank the display to pure black (OLED pixels off) while staying in charger mode.
++**/
++VOID
++EFIAPI
++UniXNUUiBlankDisplay (
++  IN UNIXNU_UI  *Ui
++  );
++
+ VOID
+ UniXNUUiOcLikeInit (
+   IN  UNIXNU_CONFIG  *Config,
+@@ -666,4 +702,79 @@ UniXNUMenuConfirm (
+   OUT UINTN      *Choice
+   );
+ 
++/**
++  Read one key from the console or a physical SimpleTextIn device (used by the
++  charger page so it does not depend on a timer event).
++**/
++BOOLEAN
++UniXNUReadPhysicalKey (
++  OUT EFI_INPUT_KEY  *Key
++  );
++
++/**
++  Program the PMIC PON action and release PS_HOLD through SCM directly from
++  the menu application.  Leaves a diagnostic line in Ui->Notice if either step
++  returns instead of the device powering off / resetting.
++**/
++VOID
++EFIAPI
++UniXNUUkePowerAction (
++  IN OUT UNIXNU_UI  *Ui,
++  IN     UINT8      Action
++  );
++
++/**
++  Parse the PON log ring in PMK8550 SDAM5/SDAM6 and return the PON trigger
++  for the current boot (0x84 USB_CHARGER, 0x85 KPDPWR_N, ...).
++**/
++EFI_STATUS
++EFIAPI
++UniXNUUkePonBootTrigger (
++  OUT UINT32       *Trigger,
++  OUT CONST CHAR8  **Name
++  );
++
++extern UINT32  UniXNUUkePonDebug[8];
++
++BOOLEAN
++EFIAPI
++UniXNUUkePonIsCharger (
++  IN UINT32  Trigger
++  );
++
++/**
++  Hardware backlight control (two KTZ8866 chips) used by charger mode.
++**/
++BOOLEAN
++EFIAPI
++UniXNUUkeBacklightOn (
++  VOID
++  );
++
++BOOLEAN
++EFIAPI
++UniXNUUkeBacklightOff (
++  VOID
++  );
++
++extern UINT32  UniXNUUkeBacklightDiag[8];
++
++/**
++  Live hardware button state: bit 0 power, bit 1 volume-up, bit 2 volume-down.
++**/
++UINT8
++EFIAPI
++UniXNUUkeRawKeys (
++  VOID
++  );
++
++/**
++  Reset through PSCI without drawing a diagnostic banner.
++**/
++VOID
++EFIAPI
++UniXNUUkePsciReset (
++  VOID
++  );
++
+ #endif
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Library/UniXNULib/Main.c
+index bf47d6c..8a2b7c0 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -8,7 +8,6 @@
+ #include "Internal.h"
+ 
+ #include <Protocol/SerialIo.h>
+-#include <UkeMemStatus.h>
+ 
+ STATIC EFI_SERIAL_IO_PROTOCOL  *mSerial;
+ 
+@@ -58,7 +57,6 @@ UniXNURun (
+   UNIXNU_CONFIG        Config;
+   UNIXNU_UI            Ui;
+   UNIXNU_INJECT_STATS  Stats;
+-  UKE_MEM_STATUS       *Mem;
+   UINTN            Index;
+   BOOLEAN          Countdown;
+   UNIXNU_ENTRY         *Entry;
+@@ -109,46 +107,106 @@ UniXNURun (
+   UniXNUInjectAcpi (&Config, &Stats);
+ 
+   UniXNUUiInit (&Config, &Ui);
+-  Mem = NULL;
+-  if (!EFI_ERROR (EfiGetSystemConfigurationTable (&gUkeMemStatusGuid, (VOID **)&Mem)) &&
+-      (Mem != NULL) && (Mem->Magic == UKE_MEM_STATUS_MAGIC))
+-  {
+-    //
+-    // A device memory driver published the DT/initrd result. Put it first:
+-    // when the payload is missing, these two numbers are the diagnosis.
+-    //
+-    UnicodeSPrint (
+-      Ui.Info,
+-      sizeof (Ui.Info),
+-      L"mem dt=%u ir=%u 0x%lx-0x%lx  drv %u/%u  kits %u  acpi %u",
+-      Mem->DtbSource,
+-      Mem->InitrdPublished,
+-      Mem->InitrdStart,
+-      Mem->InitrdEnd,
+-      (UINT32)Stats.DriversLoaded,
+-      (UINT32)Stats.DriversFailed,
+-      (UINT32)Config.KitsLoaded,
+-      (UINT32)Stats.AcpiInstalled
+-      );
+-  } else {
+-    UnicodeSPrint (
+-      Ui.Info,
+-      sizeof (Ui.Info),
+-      L"drivers %u loaded / %u failed    kits %u    acpi %u",
+-      (UINT32)Stats.DriversLoaded,
+-      (UINT32)Stats.DriversFailed,
+-      (UINT32)Config.KitsLoaded,
+-      (UINT32)Stats.AcpiInstalled
+-      );
+-  }
+ 
+-  //
+-  // UkeBootMemoryDxe reads the previous XNU panic log through its own DXE
+-  // mapping and publishes the first line in UKE_MEM_STATUS. Do not touch the
+-  // physical panic region from the application.
+-  //
+-  if ((Mem != NULL) && (Mem->Magic == UKE_MEM_STATUS_MAGIC) && (Mem->PanicLine[0] != '\0')) {
+-    UnicodeSPrint (Ui.Info, sizeof (Ui.Info), L"last panic: %a", Mem->PanicLine);
++  {
++    UINT32        PonTrigger = 0;
++    CONST CHAR8   *PonName = "none";
++
++    if (!EFI_ERROR (UniXNUUkePonBootTrigger (&PonTrigger, &PonName))) {
++      UniXNULog ("pon: trigger %02x %a", PonTrigger, PonName);
++      if (UniXNUUkePonIsCharger (PonTrigger)) {
++        EFI_INPUT_KEY  Key;
++        UINTN          DisplayMs;
++        UINTN          PowerHeldMs;
++        UINTN          WaitLoops;
++        UINT32         ComboKeys;
++        BOOLEAN        DisplayOn;
++
++        //
++        // Charger boot: real LCD backlight control, not black pixels.
++        // The panel lights up with the battery icon for three seconds, turns
++        // the backlight completely off, wakes on a short POWER press, and
++        // boots the menu only after a long POWER press (POWER + a volume key
++        // resets into ABL fastboot).
++        //
++        UniXNUUkeBacklightOn ();
++        UniXNUUiShowCharger (&Ui, NULL, NULL);
++        UniXNUUkeBacklightOn ();
++
++        DisplayOn = TRUE;
++        DisplayMs = 0;
++        PowerHeldMs = 0;
++        ComboKeys = 0;
++        for ( ; ;) {
++          UINT8    Raw = UniXNUUkeRawKeys ();
++          BOOLEAN  PowerDown = (Raw & 0x01U) != 0;
++          UINT8    VolKeys = Raw & 0x06U;
++
++          if (PowerDown) {
++            if (PowerHeldMs < 60000) {
++              PowerHeldMs += 50;
++            }
++            if (VolKeys != 0) {
++              ComboKeys |= VolKeys;
++            }
++            if (PowerHeldMs >= 1500) {
++              if (ComboKeys != 0) {
++                //
++                // Keep the keys held: the PSCI reset brings ABL back with
++                // the same power + volume combination and enters fastboot.
++                //
++                UniXNUUkeBacklightOn ();
++                UniXNUUkePsciReset ();
++              } else {
++                UniXNUUkeBacklightOn ();
++                goto ChargerDone;
++              }
++            }
++          } else if (PowerHeldMs > 0) {
++            if (PowerHeldMs < 1500) {
++              if (DisplayOn) {
++                UniXNUUkeBacklightOff ();
++                DisplayOn = FALSE;
++              } else {
++                UniXNUUiShowCharger (&Ui, NULL, NULL);
++                UniXNUUkeBacklightOn ();
++                DisplayOn = TRUE;
++                DisplayMs = 0;
++              }
++            }
++            PowerHeldMs = 0;
++            ComboKeys = 0;
++          }
++
++          if (DisplayOn) {
++            if (DisplayMs >= 3000) {
++              UniXNUUkeBacklightOff ();
++              DisplayOn = FALSE;
++              DisplayMs = 0;
++            } else {
++              DisplayMs += 50;
++            }
++          }
++          if ((gBS != NULL) && (gBS->Stall != NULL)) {
++            gBS->Stall (50000);
++          }
++        }
++ChargerDone:
++        //
++        // Drop the edge-triggered confirm key and wait for POWER release so
++        // the long press that started the boot cannot confirm a menu entry.
++        //
++        while (UniXNUReadPhysicalKey (&Key)) {
++        }
++        for (WaitLoops = 0; (WaitLoops < 40) && ((UniXNUUkeRawKeys () & 0x01U) != 0); WaitLoops++) {
++          if ((gBS != NULL) && (gBS->Stall != NULL)) {
++            gBS->Stall (50000);
++          }
++        }
++        while (UniXNUReadPhysicalKey (&Key)) {
++        }
++      }
++    }
+   }
+ 
+   Countdown = TRUE;
+@@ -187,6 +245,14 @@ UniXNURun (
+       continue;
+     }
+ 
++    if ((Entry->Type == UniXNUEntryAction) &&
++        ((Entry->Action == UniXNUActionReset) || (Entry->Action == UniXNUActionShutdown)))
++    {
++      UniXNUUkePowerAction (&Ui, (Entry->Action == UniXNUActionReset) ? 0x07 : 0x04);
++      Countdown = FALSE;
++      continue;
++    }
++
+     Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
+     if ((Entry->Type == UniXNUEntryAction) && (Entry->Action == UniXNUActionExit)) {
+       return EFI_SUCCESS;
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+index e3e4619..6ee8970 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -13,13 +13,34 @@
+ 
+ #include "Internal.h"
+ 
+-#define TICK_MS             100
++#define TICK_MS             50
+ #define DEFAULT_ROTATE_SEC  2
+ 
+ #ifndef SCAN_SUSPEND
+ #define SCAN_SUSPEND  0x0102
+ #endif
+ 
++// Mirrors UKE_BUTTONS_DIAG in uefi-uke/Platforms/Xiaomi/ukePkg/Drivers/UkeButtonsDxe/UkeButtonsDxe.c
++// (fixed window inside MemoryMapLib's Log Buffer).  Only read for the failure footer.
++#define UKE_BUTTONS_DIAG_ADDR   0xA7606000ULL
++#define UKE_BUTTONS_DIAG_MAGIC  0x314E5442U  /* "BTN1" */
++typedef struct {
++  UINT32  Magic, Attempts, Version, Apids;
++  INT32   PonApid, GpioApid;
++  UINT32  InitOk, GpioReady, ArmPonRc, ArmGpioRc, ReadPonRc, ReadGpioRc;
++  UINT32  Polls, Queue, Installed, LastRaw, ReadPon, ReadGpio;
++} MENU_BUTTONS_DIAG;
++
++// Mirrors UKE_RESET_DIAG in uefi-uke/Platforms/Xiaomi/ukePkg/Library/UkeResetSystemLib/UkeResetSystemLib.c.
++#define UKE_RESET_DIAG_ADDR   0xA7606400ULL
++#define UKE_RESET_DIAG_MAGIC  0x31445352U  /* "RSD1" */
++typedef struct {
++  UINT32  Magic, Action, Stage;
++  INT32   Apid, BtnApid;
++  UINT32  Rc, Sub, Rev2, Ctl, Ctl2, EnReg, Apids;
++  UINT64  ScmRet0, ScmRet1;
++} MENU_RESET_DIAG;
++
+ //
+ // Physical input = a SimpleTextIn instance that sits on a device path; the
+ // ConSplitter's virtual handle has none.
+@@ -57,6 +78,65 @@ CountInputDevices (
+   return Physical;
+ }
+ 
++
++//
++// Read a key from the console splitter first, then directly from any physical
++// SimpleTextIn device that has a device path. Some boots leave the splitter
++// without our hardware key handle after it was installed late, so polling the
++// physical instance keeps the menu usable without relying on ConSplitter.
++//
++STATIC
++BOOLEAN
++ReadAnyKey (
++  OUT EFI_INPUT_KEY  *Key
++  )
++{
++  EFI_STATUS  Status;
++  EFI_HANDLE  *Handles;
++  UINTN       Count;
++  UINTN       Index;
++  VOID        *Path;
++  BOOLEAN     Found;
++
++  if ((gST->ConIn != NULL) && !EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, Key))) {
++    return TRUE;
++  }
++
++  Handles = NULL;
++  Count = 0;
++  Found = FALSE;
++  Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextInProtocolGuid, NULL, &Count, &Handles);
++  if (!EFI_ERROR (Status)) {
++    for (Index = 0; Index < Count; Index++) {
++      EFI_SIMPLE_TEXT_INPUT_PROTOCOL  *Input;
++
++      if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiDevicePathProtocolGuid, &Path))) {
++        continue;
++      }
++      if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleTextInProtocolGuid, (VOID **)&Input)) || (Input == NULL)) {
++        continue;
++      }
++      if (Input == gST->ConIn) {
++        continue;
++      }
++      if (!EFI_ERROR (Input->ReadKeyStroke (Input, Key))) {
++        Found = TRUE;
++        break;
++      }
++    }
++    FreePool (Handles);
++  }
++  return Found;
++}
++
++BOOLEAN
++UniXNUReadPhysicalKey (
++  OUT EFI_INPUT_KEY  *Key
++  )
++{
++  return ReadAnyKey (Key);
++}
++
+ STATIC
+ VOID
+ DrawCountdown (
+@@ -137,6 +217,50 @@ UniXNUMenuRun (
+     );
+   if (Ui->Notice[0] != L'\0') {
+     UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
++  } else {
++    MENU_BUTTONS_DIAG  *Diag = (MENU_BUTTONS_DIAG *)(UINTN)UKE_BUTTONS_DIAG_ADDR;
++
++    if ((Diag->Magic != UKE_BUTTONS_DIAG_MAGIC) ||
++        (Diag->InitOk == 0) ||
++        (Diag->ArmPonRc != 0) ||
++        ((Diag->GpioReady != 0) && (Diag->ArmGpioRc != 0))) {
++      CHAR16  BtnLine[128];
++
++      if (Diag->Magic != UKE_BUTTONS_DIAG_MAGIC) {
++        UnicodeSPrint (BtnLine, sizeof (BtnLine), L"BTN: no driver diagnostic");
++      } else {
++        UnicodeSPrint (
++          BtnLine,
++          sizeof (BtnLine),
++          L"BTN a=%u v=%x ap=%u p=%d g=%d init=%u gp=%u arm=%x/%x rd=%x/%x %02x/%02x",
++          Diag->Attempts, Diag->Version, Diag->Apids,
++          Diag->PonApid, Diag->GpioApid,
++          Diag->InitOk, Diag->GpioReady,
++          Diag->ArmPonRc, Diag->ArmGpioRc,
++          Diag->ReadPonRc, Diag->ReadGpioRc,
++          Diag->ReadPon & 0xFFU, Diag->ReadGpio & 0xFFU
++          );
++      }
++      UniXNUUiDrawStatus (Ui, 2, BtnLine);
++    }
++
++    {
++      MENU_RESET_DIAG  *Rst = (MENU_RESET_DIAG *)(UINTN)UKE_RESET_DIAG_ADDR;
++
++      if (Rst->Magic == UKE_RESET_DIAG_MAGIC) {
++        CHAR16  RstLine[160];
++
++        UnicodeSPrint (
++          RstLine,
++          sizeof (RstLine),
++          L"RST st=%u a=%u ap=%d bp=%d rc=%d %02x/%02x en=%02x scm=%lx/%lx",
++          Rst->Stage, Rst->Action, Rst->Apid, Rst->BtnApid, (INT32)Rst->Rc,
++          Rst->Ctl & 0xFFU, Rst->Ctl2 & 0xFFU, Rst->EnReg,
++          (UINTN)Rst->ScmRet0, (UINTN)Rst->ScmRet1
++          );
++        UniXNUUiDrawStatus (Ui, 2, RstLine);
++      }
++    }
+   }
+ 
+   UniXNULog (
+@@ -201,11 +325,13 @@ UniXNUMenuRun (
+           Selected    = (Selected + 1) % Count;
+         }
+       }
+-    } else {
+-      if (EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+-        continue;
+-      }
++    }
+ 
++    if (!ReadAnyKey (&Key)) {
++      continue;
++    }
++
++    {
+       if (!UserActive) {
+         //
+         // The first key takes over: no more countdown or rotation, and the
+@@ -465,7 +591,9 @@ UniXNUMenuConfirm (
+       }
+     }
+ 
+-    if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED)) {
++    if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == CHAR_LINEFEED) ||
++        (Key.ScanCode == SCAN_SUSPEND))
++    {
+       if (Items > 0) {
+         if (Shown + 1 == Items) {
+           return FALSE;
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Ui.c b/package/UniXNUPkg/Library/UniXNULib/Ui.c
+index 30cbb96..adf9fb0 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/Ui.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Ui.c
+@@ -23,6 +23,7 @@ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mRule        = PIXEL (0x26, 0x2A, 0x
+ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mMarker      = PIXEL (0xFF, 0xFF, 0xFF);
+ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mBadge       = PIXEL (0x26, 0x2A, 0x31);
+ STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mBadgeOn     = PIXEL (0x1B, 0x44, 0xA6);
++STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mChargerBg   = PIXEL (0x04, 0x05, 0x07);
+ 
+ //
+ // Rows of the status area (UniXNUUiDrawStatus Line numbers).
+@@ -479,7 +480,7 @@ DrawFramePortrait (
+   // injection summary; each is two rows tall.
+   //
+   HasNote       = (Config->Error[0] != '\0') || (Config->Notice[0] != '\0');
+-  Ui->StatusLines = (Ui->Notice[0] != L'\0') ? STATUS_LINES : 2;
++  Ui->StatusLines = STATUS_LINES;
+   FooterRows    = (Ui->StatusLines + (HasNote ? 1 : 0) + ((Ui->Info[0] != L'\0') ? 1 : 0)) * PORTRAIT_STATUS_ROWS;
+   Ui->FooterTop = Ui->Height - Ui->Height / 32 - FooterRows * FooterPitch (Ui);
+   FillRect (Ui, Ui->Margin, Ui->FooterTop - Fch, Inner, MAX ((UINTN)1, Ui->Scale / 2), mRule);
+@@ -941,3 +942,206 @@ UniXNUUiDrawStatus (
+   FillRect (Ui, 0, Y, Ui->Width, Ch, mBackground);
+   DrawCentered (Ui, Y, Text, Ui->Scale, (Line == 0) ? mText : mDim);
+ }
++
++VOID
++UniXNUUiShowBanner (
++  IN UNIXNU_UI         *Ui,
++  IN CONST CHAR16  *Title,
++  IN CONST CHAR16  *Line1,
++  IN CONST CHAR16  *Line2,
++  IN CONST CHAR16  *Line3,
++  IN CONST CHAR16  *Line4
++  )
++{
++  CONST CHAR16  *Lines[5];
++  UINTN         Index;
++  UINTN         Count;
++  UINTN         MaxLen;
++  UINTN         Len;
++  UINTN         Scale;
++  UINTN         MaxScale;
++  UINTN         Ch;
++  UINTN         Y;
++
++  Lines[0] = Title;
++  Lines[1] = Line1;
++  Lines[2] = Line2;
++  Lines[3] = Line3;
++  Lines[4] = Line4;
++  Count    = 5;
++
++  if (Ui->Mode == UniXNUUiText) {
++    gST->ConOut->ClearScreen (gST->ConOut);
++    for (Index = 0; Index < Count; Index++) {
++      if ((Lines[Index] != NULL) && (Lines[Index][0] != L'\0')) {
++        TextPrintAt (
++          Ui,
++          3 + (UINTN)Index * 2,
++          (Index == 0) ? (EFI_WHITE | EFI_BACKGROUND_BLUE) : (EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK),
++          Lines[Index]
++          );
++      }
++    }
++
++    return;
++  }
++
++  if (Ui->Mode != UniXNUUiGraphics) {
++    return;
++  }
++
++  FillRect (Ui, 0, 0, Ui->Width, Ui->Height, mBackground);
++  FillRect (Ui, 0, 0, Ui->Width, MAX ((UINTN)24, Ui->Height / 14), mAccent);
++  FillRect (Ui, 0, Ui->Height - MAX ((UINTN)24, Ui->Height / 14), Ui->Width, MAX ((UINTN)24, Ui->Height / 14), mAccent);
++
++  MaxLen = 1;
++  for (Index = 0; Index < Count; Index++) {
++    if (Lines[Index] != NULL) {
++      Len = StrLen (Lines[Index]);
++      if (Len > MaxLen) {
++        MaxLen = Len;
++      }
++    }
++  }
++
++  MaxScale = (Ui->Width > 64) ? ((Ui->Width - 64) / (MaxLen * UNIXNU_GLYPH_WIDTH)) : 1;
++  Scale    = MIN (Ui->Scale * 2, MaxScale);
++  if (Scale < 1) {
++    Scale = 1;
++  }
++  if (Scale > 5) {
++    Scale = 5;
++  }
++
++  Ch = UNIXNU_GLYPH_HEIGHT * Scale;
++  Y  = MAX ((UINTN)(Ch * 2), Ui->Height / 7);
++  for (Index = 0; Index < Count; Index++) {
++    if ((Lines[Index] != NULL) && (Lines[Index][0] != L'\0')) {
++      DrawCentered (Ui, Y, Lines[Index], (Index == 0) ? MIN (Scale + 1, (UINTN)6) : Scale, (Index == 0) ? mText : mDim);
++      Y += Ch + Ch / 2;
++    }
++  }
++}
++
++/**
++  Full-screen charging idle page: a large battery outline with a charge bar and
++  two lines of text.  Used when the device was powered on by USB charger
++  insertion, so it waits here instead of booting macOS.
++**/
++VOID
++EFIAPI
++UniXNUUiShowCharger (
++  IN UNIXNU_UI      *Ui,
++  IN CONST CHAR16   *Line1,
++  IN CONST CHAR16   *Line2
++  )
++{
++  UINTN  BodyW;
++  UINTN  BodyH;
++  UINTN  Border;
++  UINTN  X;
++  UINTN  Y;
++  UINTN  NubW;
++  UINTN  NubH;
++  UINTN  InnerX;
++  UINTN  InnerY;
++  UINTN  InnerW;
++  UINTN  InnerH;
++  UINTN  BarW;
++  UINTN  Gap;
++  UINTN  Index;
++  UINTN  TextY;
++  UINTN  Scale;
++
++  if (Ui->Mode == UniXNUUiText) {
++    gST->ConOut->ClearScreen (gST->ConOut);
++    TextPrintAt (Ui, 4, EFI_WHITE | EFI_BACKGROUND_BLACK, L"CHARGING");
++    if ((Line1 != NULL) && (Line1[0] != L'\0')) {
++      TextPrintAt (Ui, 6, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK, Line1);
++    }
++    if ((Line2 != NULL) && (Line2[0] != L'\0')) {
++      TextPrintAt (Ui, 8, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK, Line2);
++    }
++    return;
++  }
++  if (Ui->Mode != UniXNUUiGraphics) {
++    return;
++  }
++
++  FillRect (Ui, 0, 0, Ui->Width, Ui->Height, mChargerBg);
++
++  BodyW  = (Ui->Width * 36) / 100;
++  if (BodyW < 120) {
++    BodyW = Ui->Width / 2;
++  }
++  BodyH  = (BodyW * 48) / 100;
++  Border = MAX ((UINTN)4, Ui->Width / 220);
++  X      = (Ui->Width - BodyW) / 2;
++  Y      = (Ui->Height * 30) / 100;
++  NubW   = MAX ((UINTN)8, BodyW / 18);
++  NubH   = BodyH / 3;
++
++  //
++  // Battery outline: draw the body as a filled white block, carve the
++  // interior back to background, then add the terminal nub on the right.
++  //
++  FillRect (Ui, X, Y, BodyW, BodyH, mText);
++  FillRect (Ui, X + Border, Y + Border, BodyW - 2 * Border, BodyH - 2 * Border, mChargerBg);
++  FillRect (Ui, X + BodyW, Y + (BodyH - NubH) / 2, NubW, NubH, mText);
++
++  //
++  // Four fill bars, all lit to read as charging.
++  //
++  InnerX = X + Border + Border;
++  InnerY = Y + Border + Border;
++  InnerW = BodyW - 4 * Border;
++  InnerH = BodyH - 4 * Border;
++  Gap    = MAX ((UINTN)4, InnerW / 40);
++  BarW   = (InnerW - 5 * Gap) / 4;
++  for (Index = 0; Index < 4; Index++) {
++    FillRect (Ui, InnerX + Gap + Index * (BarW + Gap), InnerY + Gap, BarW, InnerH - 2 * Gap, mAccent);
++  }
++
++  Scale = Ui->Scale;
++  if (Scale < 2) {
++    Scale = 2;
++  }
++  if (Scale > 5) {
++    Scale = 5;
++  }
++  TextY = Y + BodyH + Ui->Height / 12;
++  if (((Line1 != NULL) && (Line1[0] != L'\0')) || ((Line2 != NULL) && (Line2[0] != L'\0'))) {
++    DrawCentered (Ui, TextY, L"CHARGING", Scale, mText);
++    TextY += UNIXNU_GLYPH_HEIGHT * Scale + Ui->Height / 28;
++  }
++  if ((Line1 != NULL) && (Line1[0] != L'\0')) {
++    DrawCentered (Ui, TextY, Line1, (Scale > 2) ? Scale - 1 : Scale, mDim);
++    TextY += UNIXNU_GLYPH_HEIGHT * ((Scale > 2) ? Scale - 1 : Scale) + Ui->Height / 40;
++  }
++  if ((Line2 != NULL) && (Line2[0] != L'\0')) {
++    DrawCentered (Ui, TextY, Line2, (Scale > 2) ? Scale - 1 : Scale, mDim);
++  }
++}
++
++
++/**
++  Blank the screen to pure black (OLED pixels off) while staying in charger mode.
++**/
++VOID
++EFIAPI
++UniXNUUiBlankDisplay (
++  IN UNIXNU_UI  *Ui
++  )
++{
++  STATIC CONST EFI_GRAPHICS_OUTPUT_BLT_PIXEL  mBlack = PIXEL (0x00, 0x00, 0x00);
++
++  if (Ui == NULL) {
++    return;
++  }
++  if (Ui->Mode == UniXNUUiGraphics) {
++    FillRect (Ui, 0, 0, Ui->Width, Ui->Height, mBlack);
++  } else if (Ui->Mode == UniXNUUiText) {
++    gST->ConOut->ClearScreen (gST->ConOut);
++    gST->ConOut->SetCursorPosition (gST->ConOut, 0, 0);
++  }
++}
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UkeBacklight.c b/package/UniXNUPkg/Library/UniXNULib/UkeBacklight.c
+new file mode 100644
+index 0000000..b7104bc
+--- /dev/null
++++ b/package/UniXNUPkg/Library/UniXNULib/UkeBacklight.c
+@@ -0,0 +1,709 @@
++/** @file
++  UKE LCD backlight control through the two KTZ8866 I2C backlight drivers.
++
++  The panel backlight is driven by two Kinetic KTZ8866 chips at I2C address
++  0x11: one on QUP wrap0 SE0 (i2c@a80000) and one on QUP wrap1 SE4
++  (i2c@890000).  Both receive the same 11-bit level in BL_BRT_LSB (0x04,
++  bits 2:0) and BL_BRT_MSB (0x05).  Clearing bit 6 of BL_EN (0x08) turns the
++  backlight off without losing the saved brightness; setting bit 6 turns it
++  back on.  This is the same hardware sequence the UniXNU XNU backlight driver
++  uses, ported here with a small polled GENI I2C engine so charger mode can
++  really turn the LCD backlight off instead of painting black pixels.
++
++  Copyright (c) 2026, UniXNU contributors. All rights reserved.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include "Internal.h"
++#include <Library/IoLib.h>
++
++#define UKE_GCC_BASE        0x00100000ULL
++#define UKE_SE0_BASE        0x00A80000ULL
++#define UKE_SE1_BASE        0x00890000ULL
++#define UKE_TLMM_BASE       0x0F100000ULL
++
++#define UKE_I2C_ADDR        0x11U
++#define UKE_BL_BRT_LSB      0x04U
++#define UKE_BL_BRT_MSB      0x05U
++#define UKE_BL_ENABLE       0x08U
++#define UKE_BL_ENABLE_BIT   0x40U
++#define UKE_BL_LEVEL        1600U
++
++/* Serial engine registers (offsets in the engine's 16 KiB window). */
++#define GENI_FW_REVISION        0x0068U
++#define GENI_IF_DISABLE         0x0064U
++#define GENI_CLK_CFG            0x0048U
++#define GENI_BYTE_GRAN          0x0254U
++#define GENI_DMA_MODE           0x0258U
++#define GENI_TX_PACK0           0x0260U
++#define GENI_TX_PACK1           0x0264U
++#define GENI_TX_LEN             0x026CU
++#define GENI_RX_LEN             0x0270U
++#define GENI_SCL_COUNTERS       0x0278U
++#define GENI_RX_PACK0           0x0284U
++#define GENI_RX_PACK1           0x0288U
++#define GENI_M_CMD0             0x0600U
++#define GENI_M_CMD_CTRL         0x0604U
++#define GENI_M_IRQ_STATUS       0x0610U
++#define GENI_M_IRQ_EN           0x0614U
++#define GENI_M_IRQ_CLEAR        0x0618U
++#define GENI_TX_FIFO            0x0700U
++#define GENI_RX_FIFO            0x0780U
++#define GENI_TX_FIFO_STATUS     0x0800U
++#define GENI_RX_FIFO_STATUS     0x0804U
++#define GENI_TX_WATERMARK       0x080CU
++#define GENI_RX_WATERMARK       0x0810U
++#define GENI_RX_RFR_WATERMARK   0x0814U
++#define GENI_SE_IRQ_EN          0x0E1CU
++#define GENI_HW_PARAM_0         0x0E24U
++#define GENI_HW_PARAM_1         0x0E28U
++
++#define GENI_M_CMD_DONE         (1U << 0)
++#define GENI_M_CMD_OVERRUN      (1U << 1)
++#define GENI_M_ILLEGAL_CMD      (1U << 2)
++#define GENI_M_CMD_FAILURE      (1U << 3)
++#define GENI_M_CMD_CANCEL       (1U << 4)
++#define GENI_M_CMD_ABORT        (1U << 5)
++#define GENI_M_GP_IRQ           (0x3FU << 9)
++#define GENI_M_RX_WATERMARK     (1U << 26)
++#define GENI_M_RX_LAST          (1U << 27)
++#define GENI_M_TX_WATERMARK     (1U << 30)
++#define GENI_M_ERRORS           (GENI_M_CMD_OVERRUN | GENI_M_ILLEGAL_CMD | GENI_M_CMD_FAILURE | GENI_M_GP_IRQ)
++#define GENI_M_IRQ_WANTED       (GENI_M_CMD_DONE | GENI_M_ERRORS | GENI_M_CMD_CANCEL | GENI_M_CMD_ABORT | GENI_M_TX_WATERMARK)
++#define GENI_SE_M_IRQ_EN        (1U << 2)
++#define GENI_CMD_CTRL_ABORT     (1U << 1)
++#define GENI_CMD_CTRL_CANCEL    (1U << 2)
++#define GENI_PROTO_I2C          3U
++#define GENI_OP_WRITE           1U
++#define GENI_OP_READ            2U
++#define GENI_STOP_STRETCH       (1U << 2)
++
++enum {
++  UkeGeniIdle = 0,
++  UkeGeniTxWait,
++  UkeGeniWriteDone,
++  UkeGeniReadDone,
++  UkeGeniCancelling,
++  UkeGeniAborting
++};
++
++enum {
++  UkeGeniPending = 0,
++  UkeGeniDone = 1,
++  UkeGeniFailed = 2
++};
++
++enum {
++  UkeGeniOk = 0,
++  UkeGeniErrBusy,
++  UkeGeniErrBus,
++  UkeGeniErrTimeout,
++  UkeGeniErrNoData,
++  UkeGeniErrState
++};
++
++typedef struct {
++  UINTN   Base;
++  UINT8   Phase;
++  UINT8   Reading;
++  UINT8   Data;
++  UINT8   Error;
++  UINT8   TxWords;
++  UINT8   RxDone;
++  UINT32  Tx[2];
++  UINT32  Rx;
++  UINT32  ErrorStatus;
++  UINT32  TxFifoWords;
++  UINT32  RxFifoWords;
++  UINT32  Done;
++  UINT32  Failed;
++  UINT32  Timeouts;
++} UKE_GENI;
++
++STATIC UKE_GENI  mGeni[2];
++STATIC BOOLEAN   mEngineReady[2];
++STATIC BOOLEAN   mBacklightReady;
++
++UINT32  UniXNUUkeBacklightDiag[8];
++
++STATIC
++UINT32
++UkeGeniRd (
++  IN UKE_GENI  *G,
++  IN UINT32    Reg
++  )
++{
++  return MmioRead32 (G->Base + Reg);
++}
++
++STATIC
++VOID
++UkeGeniWr (
++  IN UKE_GENI  *G,
++  IN UINT32    Reg,
++  IN UINT32    Value
++  )
++{
++  MmioWrite32 (G->Base + Reg, Value);
++}
++
++STATIC
++INTN
++UkeGeniFinish (
++  IN UKE_GENI  *G,
++  IN INTN      Error,
++  IN UINT32    Status
++  )
++{
++  G->Phase = UkeGeniIdle;
++  UkeGeniWr (G, GENI_TX_WATERMARK, 0);
++  if (G->Reading) {
++    if (Error != UkeGeniOk) {
++      UINT32  Words = UkeGeniRd (G, GENI_RX_FIFO_STATUS) & 0x01FFFFFFU;
++      while (Words-- != 0) {
++        (VOID)UkeGeniRd (G, GENI_RX_FIFO);
++      }
++    }
++    UkeGeniWr (G, GENI_M_IRQ_EN, GENI_M_IRQ_WANTED);
++  }
++  G->Reading = 0;
++  if (Error == UkeGeniOk) {
++    G->Done++;
++    return UkeGeniDone;
++  }
++  G->Error = (UINT8)Error;
++  G->ErrorStatus = Status;
++  G->Failed++;
++  return UkeGeniFailed;
++}
++
++STATIC
++VOID
++UkeGeniPrepareRead (
++  IN UKE_GENI  *G,
++  IN UINT32    Length
++  )
++{
++  UINT32  Mark = (G->RxFifoWords > 1) ? (G->RxFifoWords - 1) : 1;
++
++  G->RxDone = 0;
++  UkeGeniWr (G, GENI_RX_WATERMARK, Mark);
++  UkeGeniWr (G, GENI_RX_RFR_WATERMARK, G->RxFifoWords);
++  UkeGeniWr (G, GENI_M_IRQ_EN, GENI_M_IRQ_WANTED | GENI_M_RX_WATERMARK | GENI_M_RX_LAST);
++  UkeGeniWr (G, GENI_RX_LEN, Length);
++}
++
++STATIC
++VOID
++UkeGeniCommand (
++  IN UKE_GENI       *G,
++  IN CONST UINT8    *Bytes,
++  IN UINT32         Length,
++  IN BOOLEAN        Hold
++  )
++{
++  UINT32  Index;
++
++  G->Tx[0] = 0;
++  G->Tx[1] = 0;
++  for (Index = 0; Index < Length; Index++) {
++    G->Tx[Index / 4] |= (UINT32)Bytes[Index] << (8 * (Index % 4));
++  }
++  G->TxWords = (UINT8)((Length + 3) / 4);
++  UkeGeniWr (G, GENI_TX_LEN, Length);
++  UkeGeniWr (
++    G,
++    GENI_M_CMD0,
++    (GENI_OP_WRITE << 27) | ((UINT32)UKE_I2C_ADDR << 9) | (Hold ? GENI_STOP_STRETCH : 0)
++    );
++  UkeGeniWr (G, GENI_TX_WATERMARK, 1);
++  G->Phase = UkeGeniTxWait;
++}
++
++STATIC
++INTN
++UkeGeniEvent (
++  IN UKE_GENI  *G,
++  IN UINT32    Status
++  )
++{
++  UINT32  Index;
++
++  if (Status == 0) {
++    return UkeGeniPending;
++  }
++  switch (G->Phase) {
++    case UkeGeniIdle:
++      return UkeGeniPending;
++    case UkeGeniCancelling:
++      return ((Status & GENI_M_CMD_CANCEL) != 0) ? UkeGeniFinish (G, UkeGeniErrTimeout, G->ErrorStatus) : UkeGeniPending;
++    case UkeGeniAborting:
++      return ((Status & GENI_M_CMD_ABORT) != 0) ? UkeGeniFinish (G, UkeGeniErrTimeout, G->ErrorStatus) : UkeGeniPending;
++    default:
++      break;
++  }
++
++  if ((Status & GENI_M_ERRORS) != 0) {
++    return UkeGeniFinish (G, UkeGeniErrBus, Status);
++  }
++  if (G->Phase == UkeGeniTxWait) {
++    if ((Status & GENI_M_TX_WATERMARK) != 0) {
++      for (Index = 0; Index < G->TxWords; Index++) {
++        UkeGeniWr (G, GENI_TX_FIFO, G->Tx[Index]);
++      }
++      UkeGeniWr (G, GENI_TX_WATERMARK, 0);
++      G->Phase = UkeGeniWriteDone;
++    }
++    if ((Status & GENI_M_CMD_DONE) == 0) {
++      return UkeGeniPending;
++    }
++    if (G->Phase == UkeGeniTxWait) {
++      return UkeGeniFinish (G, UkeGeniErrState, Status);
++    }
++  }
++  if (G->Phase == UkeGeniReadDone) {
++    if ((G->RxDone == 0) && ((UkeGeniRd (G, GENI_RX_FIFO_STATUS) & 0x01FFFFFFU) != 0)) {
++      G->Rx = UkeGeniRd (G, GENI_RX_FIFO);
++      G->Data = (UINT8)G->Rx;
++      G->RxDone = 1;
++    }
++    if ((Status & GENI_M_CMD_DONE) == 0) {
++      return UkeGeniPending;
++    }
++    return (G->RxDone != 0) ? UkeGeniFinish (G, UkeGeniOk, 0) : UkeGeniFinish (G, UkeGeniErrNoData, Status);
++  }
++  if ((Status & GENI_M_CMD_DONE) == 0) {
++    return UkeGeniPending;
++  }
++  if (G->Phase == UkeGeniWriteDone) {
++    if (G->Reading == 0) {
++      return UkeGeniFinish (G, UkeGeniOk, 0);
++    }
++    UkeGeniPrepareRead (G, 1);
++    UkeGeniWr (G, GENI_M_CMD0, (GENI_OP_READ << 27) | ((UINT32)UKE_I2C_ADDR << 9));
++    G->Phase = UkeGeniReadDone;
++    return UkeGeniPending;
++  }
++  return UkeGeniFinish (G, UkeGeniErrState, Status);
++}
++
++STATIC
++INTN
++UkeGeniTimeout (
++  IN UKE_GENI  *G
++  )
++{
++  switch (G->Phase) {
++    case UkeGeniIdle:
++      return UkeGeniPending;
++    case UkeGeniCancelling:
++      UkeGeniWr (G, GENI_M_CMD_CTRL, GENI_CMD_CTRL_ABORT);
++      G->Phase = UkeGeniAborting;
++      return UkeGeniPending;
++    case UkeGeniAborting:
++      return UkeGeniFinish (G, UkeGeniErrTimeout, G->ErrorStatus);
++    default:
++      G->Timeouts++;
++      G->ErrorStatus = UkeGeniRd (G, GENI_M_IRQ_STATUS);
++      UkeGeniWr (G, GENI_TX_WATERMARK, 0);
++      UkeGeniWr (G, GENI_M_CMD_CTRL, GENI_CMD_CTRL_CANCEL);
++      G->Phase = UkeGeniCancelling;
++      return UkeGeniPending;
++  }
++}
++
++STATIC
++INTN
++UkeGeniRun (
++  IN UKE_GENI  *G
++  )
++{
++  UINT32  WaitUs = 0;
++  UINT32  Stage = 0;
++  UINT32  Status;
++  INTN    Result;
++
++  while (G->Phase != UkeGeniIdle) {
++    Status = UkeGeniRd (G, GENI_M_IRQ_STATUS);
++    if (Status != 0) {
++      UkeGeniWr (G, GENI_M_IRQ_CLEAR, Status);
++      Result = UkeGeniEvent (G, Status);
++      if (Result != UkeGeniPending) {
++        return Result;
++      }
++      continue;
++    }
++    if ((gBS != NULL) && (gBS->Stall != NULL)) {
++      gBS->Stall (10);
++    }
++    WaitUs += 10;
++    if (WaitUs >= 5000) {
++      WaitUs = 0;
++      Result = UkeGeniTimeout (G);
++      if (Result != UkeGeniPending) {
++        return Result;
++      }
++      if (++Stage > 3) {
++        return UkeGeniFailed;
++      }
++    }
++  }
++  return UkeGeniDone;
++}
++
++STATIC
++INTN
++UkeGeniPrepare (
++  IN UKE_GENI  *G,
++  IN UINTN     Base
++  )
++{
++  UINT32  Proto;
++  UINT32  Param;
++
++  ZeroMem (G, sizeof (*G));
++  G->Base = Base;
++  Proto = (UkeGeniRd (G, GENI_FW_REVISION) >> 8) & 0xFFU;
++  if ((Proto != GENI_PROTO_I2C) || ((UkeGeniRd (G, GENI_IF_DISABLE) & 1U) != 0) ||
++      ((UkeGeniRd (G, GENI_CLK_CFG) & 1U) == 0) || (UkeGeniRd (G, GENI_SCL_COUNTERS) == 0))
++  {
++    return -1;
++  }
++
++  UkeGeniWr (G, GENI_DMA_MODE, 0);
++  UkeGeniWr (G, GENI_TX_PACK0, 0x7F8FE);
++  UkeGeniWr (G, GENI_TX_PACK1, 0xFFEFE);
++  UkeGeniWr (G, GENI_RX_PACK0, 0x7F8FE);
++  UkeGeniWr (G, GENI_RX_PACK1, 0xFFEFE);
++  UkeGeniWr (G, GENI_BYTE_GRAN, 0);
++  UkeGeniWr (G, GENI_TX_WATERMARK, 0);
++
++  Param = UkeGeniRd (G, GENI_HW_PARAM_0);
++  G->TxFifoWords = (Param >> 16) & 0x3FU;
++  if (G->TxFifoWords == 0) {
++    G->TxFifoWords = 16;
++  }
++  Param = UkeGeniRd (G, GENI_HW_PARAM_1);
++  G->RxFifoWords = (Param >> 16) & 0x3FU;
++  if (G->RxFifoWords == 0) {
++    G->RxFifoWords = 16;
++  }
++
++  UkeGeniWr (G, GENI_M_IRQ_CLEAR, 0xFFFFFFFFU);
++  UkeGeniWr (G, GENI_M_IRQ_EN, GENI_M_IRQ_WANTED);
++  UkeGeniWr (G, GENI_SE_IRQ_EN, UkeGeniRd (G, GENI_SE_IRQ_EN) | GENI_SE_M_IRQ_EN);
++  return 0;
++}
++
++STATIC
++INTN
++UkeGeniWrite (
++  IN UKE_GENI  *G,
++  IN UINT8     Reg,
++  IN UINT8     Value
++  )
++{
++  UINT8  Bytes[2];
++
++  if (G->Phase != UkeGeniIdle) {
++    return -1;
++  }
++  Bytes[0] = Reg;
++  Bytes[1] = Value;
++  G->Reading = 0;
++  G->Error = UkeGeniOk;
++  UkeGeniCommand (G, Bytes, 2, FALSE);
++  return (UkeGeniRun (G) == UkeGeniDone) ? 0 : -1;
++}
++
++STATIC
++INTN
++UkeGeniRead (
++  IN  UKE_GENI  *G,
++  IN  UINT8     Reg,
++  OUT UINT8     *Value
++  )
++{
++  UINT8  Byte;
++
++  if (G->Phase != UkeGeniIdle) {
++    return -1;
++  }
++  Byte = Reg;
++  G->Reading = 1;
++  G->Error = UkeGeniOk;
++  UkeGeniCommand (G, &Byte, 1, TRUE);
++  if (UkeGeniRun (G) != UkeGeniDone) {
++    return -1;
++  }
++  *Value = G->Data;
++  return 0;
++}
++
++STATIC
++VOID
++UkeBacklightPins (
++  VOID
++  )
++{
++  STATIC CONST UINTN  Pins[] = { 52, 53, 176, 177 };
++  UINTN               Index;
++  UINTN               Address;
++  UINT32              Config;
++
++  for (Index = 0; Index < ARRAY_SIZE (Pins); Index++) {
++    Address = (UINTN)UKE_TLMM_BASE + 0x1000U * Pins[Index];
++    Config = MmioRead32 (Address);
++    Config &= ~((0xFU << 2) | (0x7U << 6) | (1U << 9) | 3U);
++    Config |= (1U << 2) | 3U;
++    MmioWrite32 (Address, Config);
++  }
++}
++
++STATIC
++VOID
++UkeBacklightClocks (
++  VOID
++  )
++{
++  STATIC CONST UINT32  Votes[2] = { 0x52008U, 0x52010U };
++  STATIC CONST UINT32  VoteBits[2] = {
++    (1U << 18) | (1U << 19) | (1U << 20) | (1U << 21) | (1U << 22),
++    (1U << 3) | (1U << 0) | (1U << 2) | (1U << 1) | (1U << 8)
++  };
++  STATIC CONST UINT32  Halt[] = {
++    0x23018U, 0x23008U, 0x23000U, 0x23004U, 0x18004U,
++    0x23168U, 0x23158U, 0x23150U, 0x23154U, 0x1E4E4U
++  };
++  UINTN   Index;
++  UINT32  Loops;
++  UINT32  Value;
++
++  for (Index = 0; Index < 2; Index++) {
++    Value = MmioRead32 ((UINTN)UKE_GCC_BASE + Votes[Index]);
++    MmioWrite32 ((UINTN)UKE_GCC_BASE + Votes[Index], Value | VoteBits[Index]);
++  }
++  for (Index = 0; Index < ARRAY_SIZE (Halt); Index++) {
++    Value = MmioRead32 ((UINTN)UKE_GCC_BASE + Halt[Index]);
++    if ((Value & (1U << 1)) != 0) {
++      continue;
++    }
++    for (Loops = 0; (Loops < 200) && ((Value & (1U << 31)) != 0); Loops++) {
++      if ((gBS != NULL) && (gBS->Stall != NULL)) {
++        gBS->Stall (1);
++      }
++      Value = MmioRead32 ((UINTN)UKE_GCC_BASE + Halt[Index]);
++    }
++  }
++}
++
++STATIC
++BOOLEAN
++UkeBacklightConfigureEngine (
++  IN UINTN  Index
++  )
++{
++  UINTN   Se;
++  UINT32  Cmd;
++  UINT32  Config;
++  UINT32  Dfs;
++  UINT32  ClockSelect;
++  UINT32  InheritedMclk;
++  UINT32  InheritedScl;
++  UINT32  Timing;
++  UINT32  Loops;
++  UINT32  Value;
++  UINT32  Fw;
++  UINT32  Interface;
++  UINT32  Status;
++
++  Se = (Index == 0) ? (UINTN)UKE_SE0_BASE : (UINTN)UKE_SE1_BASE;
++  Fw = MmioRead32 (Se + GENI_FW_REVISION);
++  Interface = MmioRead32 (Se + GENI_IF_DISABLE);
++  Status = MmioRead32 (Se + 0x40U);
++  InheritedMclk = MmioRead32 (Se + GENI_CLK_CFG);
++  InheritedScl = MmioRead32 (Se + GENI_SCL_COUNTERS);
++  Cmd = (Index == 0) ? 0x18010U : 0x1E4F0U;
++  Config = Cmd + 4U;
++  Dfs = MmioRead32 ((UINTN)UKE_GCC_BASE + Cmd + 0x14U);
++
++  if (((Fw >> 8) & 0xFFU) != GENI_PROTO_I2C || ((Interface & 1U) != 0) || ((Status & 0x1001U) != 0)) {
++    return FALSE;
++  }
++
++  ClockSelect = 0;
++  if ((Dfs & 1U) != 0) {
++    while (ClockSelect < 8) {
++      Value = MmioRead32 ((UINTN)UKE_GCC_BASE + Cmd + 0x1CU + 4U * ClockSelect);
++      if ((Value & 0x371FU) == 1U) {
++        break;
++      }
++      ClockSelect++;
++    }
++    if (ClockSelect == 8) {
++      UINT32  Inherited = MmioRead32 (Se + 0x7CU);
++      if (Inherited >= 8) {
++        return FALSE;
++      }
++      Value = MmioRead32 ((UINTN)UKE_GCC_BASE + Cmd + 0x1CU + 4U * Inherited);
++      if ((Value & 0x371FU) != 0) {
++        return FALSE;
++      }
++      ClockSelect = Inherited;
++    }
++  } else {
++    Value = MmioRead32 ((UINTN)UKE_GCC_BASE + Config);
++    if ((Value & 0x371FU) != 1U) {
++      MmioWrite32 ((UINTN)UKE_GCC_BASE + Config, (Value & ~0x371FU) | 1U);
++      MmioWrite32 ((UINTN)UKE_GCC_BASE + Cmd, MmioRead32 ((UINTN)UKE_GCC_BASE + Cmd) | 1U);
++    }
++    for (Loops = 0; (Loops < 2000) && ((MmioRead32 ((UINTN)UKE_GCC_BASE + Cmd) & 1U) != 0); Loops++) {
++      if ((gBS != NULL) && (gBS->Stall != NULL)) {
++        gBS->Stall (1);
++      }
++    }
++    if (((MmioRead32 ((UINTN)UKE_GCC_BASE + Cmd) & 0x80000001U) != 0) ||
++        ((MmioRead32 ((UINTN)UKE_GCC_BASE + Config) & 0x371FU) != 1U))
++    {
++      return FALSE;
++    }
++  }
++
++  MmioWrite32 (Se + 0x28U, MmioRead32 (Se + 0x28U) | 0x7FU);
++  MmioWrite32 (Se + 0xE30U, MmioRead32 (Se + 0xE30U) | 0xFU);
++  MmioWrite32 (Se + 0x24U, 0x7FU);
++  MmioWrite32 (Se + 0x20U, 1U);
++  MmioWrite32 (Se + 0xE18U, 0);
++  MmioWrite32 (Se + 0x7CU, ClockSelect);
++  Timing = ((InheritedMclk == 0x21U) && (InheritedScl == 0x503018U)) ? 0x503018U : ((7U << 20) | (10U << 10) | 24U);
++  MmioWrite32 (Se + GENI_CLK_CFG, 0x21U);
++  MmioWrite32 (Se + GENI_SCL_COUNTERS, Timing);
++
++  return (MmioRead32 (Se + 0x7CU) == ClockSelect) &&
++         (MmioRead32 (Se + GENI_CLK_CFG) == 0x21U) &&
++         (MmioRead32 (Se + GENI_SCL_COUNTERS) == Timing);
++}
++
++STATIC
++BOOLEAN
++UkeBacklightInit (
++  VOID
++  )
++{
++  UINTN  Index;
++  UINT8  Value;
++
++  if (mBacklightReady) {
++    return TRUE;
++  }
++
++  UkeBacklightPins ();
++  UkeBacklightClocks ();
++  for (Index = 0; Index < 2; Index++) {
++    mEngineReady[Index] = FALSE;
++    if (!UkeBacklightConfigureEngine (Index)) {
++      UniXNUUkeBacklightDiag[Index] = 0x100U + (UINT32)Index;
++      continue;
++    }
++    if (UkeGeniPrepare (&mGeni[Index], (Index == 0) ? (UINTN)UKE_SE0_BASE : (UINTN)UKE_SE1_BASE) != 0) {
++      UniXNUUkeBacklightDiag[Index] = 0x200U + (UINT32)Index;
++      continue;
++    }
++    if (UkeGeniRead (&mGeni[Index], UKE_BL_ENABLE, &Value) != 0) {
++      UniXNUUkeBacklightDiag[Index] = 0x300U + (UINT32)Index;
++      continue;
++    }
++    mEngineReady[Index] = TRUE;
++    UniXNUUkeBacklightDiag[4 + Index] = Value;
++  }
++
++  mBacklightReady = mEngineReady[0] || mEngineReady[1];
++  UniXNULog (
++    "backlight: init engines %u/%u, en %02x/%02x",
++    (UINT32)mEngineReady[0],
++    (UINT32)mEngineReady[1],
++    (UINT32)UniXNUUkeBacklightDiag[4],
++    (UINT32)UniXNUUkeBacklightDiag[5]
++    );
++  return mBacklightReady;
++}
++
++STATIC
++BOOLEAN
++UkeBacklightOne (
++  IN UINTN    Index,
++  IN BOOLEAN  Enable
++  )
++{
++  UKE_GENI  *G = &mGeni[Index];
++  UINT8     Current = 0;
++  UINT8     Wanted;
++
++  if (!mEngineReady[Index]) {
++    return FALSE;
++  }
++  if (Enable) {
++    if (UkeGeniWrite (G, UKE_BL_BRT_LSB, (UINT8)(UKE_BL_LEVEL & 7U)) != 0) {
++      return FALSE;
++    }
++    if (UkeGeniWrite (G, UKE_BL_BRT_MSB, (UINT8)((UKE_BL_LEVEL >> 3) & 0xFFU)) != 0) {
++      return FALSE;
++    }
++  }
++  if (UkeGeniRead (G, UKE_BL_ENABLE, &Current) != 0) {
++    return FALSE;
++  }
++  Wanted = Enable ? (UINT8)(Current | UKE_BL_ENABLE_BIT) : (UINT8)(Current & ~UKE_BL_ENABLE_BIT);
++  if (Wanted != Current) {
++    if (UkeGeniWrite (G, UKE_BL_ENABLE, Wanted) != 0) {
++      return FALSE;
++    }
++    if (UkeGeniRead (G, UKE_BL_ENABLE, &Current) != 0) {
++      return FALSE;
++    }
++  }
++  UniXNUUkeBacklightDiag[2 + Index] = Current;
++  return ((Current & UKE_BL_ENABLE_BIT) != 0) == Enable;
++}
++
++/**
++  Initialize both KTZ8866 backlight controllers and turn the LCD backlight on
++  at a normal level.  Returns TRUE if at least one controller responded.
++**/
++BOOLEAN
++EFIAPI
++UniXNUUkeBacklightOn (
++  VOID
++  )
++{
++  BOOLEAN  First;
++  BOOLEAN  Second;
++
++  if (!UkeBacklightInit ()) {
++    return FALSE;
++  }
++  First = UkeBacklightOne (0, TRUE);
++  Second = UkeBacklightOne (1, TRUE);
++  return First || Second;
++}
++
++/**
++  Turn both KTZ8866 backlight outputs off by clearing BL_EN bit 6 while
++  keeping the programmed brightness.  The LCD becomes completely dark.
++**/
++BOOLEAN
++EFIAPI
++UniXNUUkeBacklightOff (
++  VOID
++  )
++{
++  BOOLEAN  First;
++  BOOLEAN  Second;
++
++  if (!mBacklightReady) {
++    return FALSE;
++  }
++  First = UkeBacklightOne (0, FALSE);
++  Second = UkeBacklightOne (1, FALSE);
++  return First || Second;
++}
+\ No newline at end of file
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UkePower.c b/package/UniXNUPkg/Library/UniXNULib/UkePower.c
+new file mode 100644
+index 0000000..b678599
+--- /dev/null
++++ b/package/UniXNUPkg/Library/UniXNULib/UkePower.c
+@@ -0,0 +1,483 @@
++/** @file
++  UKE menu power actions, PSCI-only diagnostic.
++
++  The PMK8550 PON on this board reports subtype 0x09 (PON Gen3 HLOS) and
++  revision 2.  Its old PS_HOLD_RST_CTL/CTL2 registers at 0x5A/0x5B read back
++  zero and ignore writes, so the qpnp-power-on Gen1/Gen2 PS_HOLD programming
++  cannot select SHUTDOWN/HARD_RESET here.  This build therefore skips PON and
++  SCM entirely and calls PSCI SYSTEM_OFF / SYSTEM_RESET directly, showing the
++  PSCI version/feature query and any return value full-screen.
++
++  Copyright (c) 2026, UniXNU contributors. All rights reserved.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include "Internal.h"
++
++#include <Library/ArmMonitorLib.h>
++#include <Library/IoLib.h>
++
++#define UKE_RESET_DIAG_ADDR     0xA7606400ULL
++#define UKE_RESET_DIAG_MAGIC    0x31445352U /* "RSD1" */
++
++#define UKE_PSCI_VERSION        0x84000000ULL
++#define UKE_PSCI_FEATURES       0x8400000AULL
++#define UKE_PSCI_SYSTEM_OFF     0x84000008ULL
++#define UKE_PSCI_SYSTEM_RESET   0x84000009ULL
++
++#define UKE_PSCI_PRECHECK_HOLD_US  8000000U
++#define UKE_PSCI_HOLD_US          15000000U
++
++typedef struct {
++  UINT32  Magic;
++  UINT32  Action;
++  UINT32  Stage;
++  INT32   Apid;
++  INT32   BtnApid;
++  UINT32  Rc;
++  UINT32  Sub;
++  UINT32  Rev2;
++  UINT32  Ctl;
++  UINT32  Ctl2;
++  UINT32  EnReg;
++  UINT32  Apids;
++  UINT64  ScmRet0;
++  UINT64  ScmRet1;
++} UKE_MENU_RESET_DIAG;
++
++
++#define UKE_SPMI_CORE_BASE   0x0C400000ULL
++#define UKE_SPMI_OBS_BASE    0x0C440000ULL
++#define UKE_SPMI_CHN_BASE    0x0C500000ULL
++#define UKE_SPMI_CNFG_BASE   0x0C42D000ULL
++
++#define UKE_SPMI_OP_EXT_READL  1U
++#define UKE_SPMI_STATUS_DONE   0x1U
++#define UKE_SPMI_STATUS_ERRORS 0xEU
++#define UKE_SPMI_POLLS         100000U
++
++#define UKE_PON_SDAM_PPID      0x074U
++#define UKE_PON_SDAM_LAST_PPID 0x075U
++#define UKE_PON_DATA_START     0x4BU
++#define UKE_PON_DATA_LEN       0x75U
++
++#define UKE_PON_PMIC_PPID      0x013U
++#define UKE_GPIO_PMIC_PPID     0x18DU
++#define UKE_PMIC_RT_STS        0x10U
++
++UINT32  UniXNUUkePonDebug[8];
++
++STATIC
++INTN
++UkePonWait (
++  IN UINTN  Channel
++  )
++{
++  UINTN  N;
++
++  for (N = 0; N < UKE_SPMI_POLLS; N++) {
++    UINT32  Status = MmioRead32 (Channel + 0x08);
++    if ((Status & UKE_SPMI_STATUS_DONE) != 0) {
++      return ((Status & UKE_SPMI_STATUS_ERRORS) != 0) ? 2 : 0;
++    }
++  }
++  return 1;
++}
++
++/**
++  Read one byte through the SPMI observer channel.  Observer reads do not
++  require owning the APID (only RW/CHN accesses and ACC_ENABLE do), so this
++  is safe for peripherals owned by another execution environment.
++**/
++STATIC
++INTN
++UkePonRead8 (
++  IN  INTN   Apid,
++  IN  UINT8  ByteAddr,
++  OUT UINT8  *Value
++  )
++{
++  UINTN  Channel = (UINTN)UKE_SPMI_OBS_BASE + (UINTN)0x20 * (UINTN)Apid;
++  INTN   Rc;
++
++  MmioWrite32 (Channel + 0x00, ((UINT32)UKE_SPMI_OP_EXT_READL << 27) | ((UINT32)ByteAddr << 4));
++  Rc = UkePonWait (Channel);
++  if (Rc != 0) {
++    return Rc;
++  }
++
++  *Value = (UINT8)MmioRead32 (Channel + 0x18);
++  return 0;
++}
++
++/**
++  Find an APID for the given PPID across both SPMI buses.  Prefer an APID
++  owned by EE0; otherwise return any matching APID, since observer reads are
++  allowed regardless of owner.  Never touch CHN/ACC_ENABLE here.
++**/
++STATIC
++INTN
++UkePonFindApid (
++  IN UINT16  Ppid
++  )
++{
++  UINT32  Version = MmioRead32 ((UINTN)UKE_SPMI_CORE_BASE);
++  UINT32  Count0  = MmioRead32 ((UINTN)UKE_SPMI_CORE_BASE + 0x04) & 0x7FFU;
++  UINT32  Count1  = MmioRead32 ((UINTN)UKE_SPMI_CORE_BASE + 0x08) & 0x7FFU;
++  UINT32  Total   = Count0 + Count1;
++  INTN    Any     = -1;
++  INTN    Owned   = -1;
++  UINT32  Index;
++
++  if (Version < 0x70000000U || Version >= 0x80000000U) {
++    return -1;
++  }
++  if (Total == 0 || Total > 1024) {
++    Total = Count0;
++  }
++
++  for (Index = 0; Index < Total; Index++) {
++    UINT32  Map = MmioRead32 ((UINTN)UKE_SPMI_CORE_BASE + 0x2000 + 4 * Index);
++    UINT32  Owner;
++
++    if (Map == 0 || ((Map >> 8) & 0xFFFU) != Ppid) {
++      continue;
++    }
++
++    if (Index < Count0) {
++      Owner = MmioRead32 ((UINTN)UKE_SPMI_CNFG_BASE + 4 * Index) & 7U;
++    } else {
++      Owner = MmioRead32 ((UINTN)UKE_SPMI_CNFG_BASE + 0x5000 + 4 * (Index - Count0)) & 7U;
++    }
++
++    if ((Map & (1U << 24)) != 0 && Owner == 0) {
++      Owned = (INTN)Index;
++      UniXNUUkePonDebug[6] = Map;
++      UniXNUUkePonDebug[7] = Owner;
++    } else if (Any < 0) {
++      Any = (INTN)Index;
++      if (Owned < 0) {
++        UniXNUUkePonDebug[6] = Map;
++        UniXNUUkePonDebug[7] = Owner;
++      }
++    }
++  }
++
++  return (Owned >= 0) ? Owned : Any;
++}
++
++/**
++  Read the PON log ring in SDAM5/SDAM6 and return the most recent PON trigger
++  (event id 1) recorded for the current boot.  Trigger 0x84 is USB_CHARGER,
++  0x85 KPDPWR_N, 0x86 KPDPWR_AND/OR_RESIN, 0x87 RESIN_N, 0x202 RTC_ALARM.
++**/
++EFI_STATUS
++EFIAPI
++UniXNUUkePonBootTrigger (
++  OUT UINT32             *Trigger,
++  OUT CONST CHAR8        **Name
++  )
++{
++  INTN    Apid[4];
++  INTN    SdamApid;
++  UINT8   Header[3];
++  UINT8   Data[4 * UKE_PON_DATA_LEN];
++  UINTN   SdamCount;
++  UINTN   EndSdam;
++  UINTN   EndAddr;
++  UINTN   Total;
++  UINTN   Records;
++  INTN    Start;
++  UINTN   Index;
++  UINTN   Pos;
++  UINT32  Last = 0;
++  BOOLEAN HaveLast = FALSE;
++  INTN    Rc;
++
++  *Trigger = 0;
++  *Name    = "none";
++
++  for (Index = 0; Index < 8; Index++) {
++    UniXNUUkePonDebug[Index] = 0xFFFFFFFFU;
++  }
++
++  SdamApid = UkePonFindApid (UKE_PON_SDAM_PPID);
++  UniXNUUkePonDebug[0] = (UINT32)SdamApid;
++  if (SdamApid < 0) {
++    return EFI_NOT_FOUND;
++  }
++  Rc = UkePonRead8 (SdamApid, 0x45, &Header[0]);
++  if (Rc != 0) {
++    UniXNUUkePonDebug[2] = (UINT32)Rc;
++    return EFI_NOT_FOUND;
++  }
++  Rc = UkePonRead8 (SdamApid, 0x46, &Header[1]);
++  if (Rc != 0) {
++    UniXNUUkePonDebug[2] = (UINT32)(10 + Rc);
++    return EFI_NOT_FOUND;
++  }
++  Rc = UkePonRead8 (SdamApid, 0x47, &Header[2]);
++  if (Rc != 0) {
++    UniXNUUkePonDebug[2] = (UINT32)(20 + Rc);
++    return EFI_NOT_FOUND;
++  }
++  UniXNUUkePonDebug[3] = Header[0];
++  UniXNUUkePonDebug[4] = Header[1];
++  UniXNUUkePonDebug[5] = Header[2];
++
++  SdamCount = (UINTN)Header[0] + 1;
++  EndAddr   = Header[1];
++  EndSdam   = Header[2];
++  if ((SdamCount == 0) || (SdamCount > 4) || (EndSdam >= SdamCount) ||
++      (EndAddr < UKE_PON_DATA_START) || (EndAddr >= UKE_PON_DATA_START + UKE_PON_DATA_LEN))
++  {
++    return EFI_NOT_FOUND;
++  }
++
++  for (Index = 0; Index < SdamCount; Index++) {
++    Apid[Index] = UkePonFindApid ((UINT16)(UKE_PON_SDAM_PPID + Index));
++    if (Index == 1) {
++      UniXNUUkePonDebug[1] = (UINT32)Apid[Index];
++    }
++    if (Apid[Index] < 0) {
++      return EFI_NOT_FOUND;
++    }
++  }
++
++  for (Index = 0; Index < SdamCount; Index++) {
++    UINTN  J;
++
++    for (J = 0; J < UKE_PON_DATA_LEN; J++) {
++      Rc = UkePonRead8 (Apid[Index], (UINT8)(UKE_PON_DATA_START + J), &Data[Index * UKE_PON_DATA_LEN + J]);
++      if (Rc != 0) {
++        return EFI_NOT_FOUND;
++      }
++    }
++  }
++
++  Total   = SdamCount * UKE_PON_DATA_LEN;
++  Records = Total / 4;
++  Start   = (INTN)(EndSdam * UKE_PON_DATA_LEN + EndAddr - UKE_PON_DATA_START - Records * 4);
++  while (Start < 0) {
++    Start += (INTN)Total;
++  }
++  Start %= (INTN)Total;
++
++  for (Index = 0; Index < Records; Index++) {
++    UINT8  Rec[4];
++    UINTN  K;
++    UINT32  EventData;
++
++    Pos = (UINTN)(Start + (INTN)(Index * 4)) % Total;
++    for (K = 0; K < 4; K++) {
++      Rec[K] = Data[(Pos + K) % Total];
++    }
++
++    if ((Rec[0] == 0) || (Rec[1] != 1)) {
++      continue;
++    }
++    EventData = ((UINT32)Rec[2] << 8) | (UINT32)Rec[3];
++    Last = EventData;
++    HaveLast = TRUE;
++  }
++
++  if (!HaveLast) {
++    return EFI_NOT_FOUND;
++  }
++
++  *Trigger = Last;
++  switch (Last) {
++  case 0x84:   *Name = "PS_HOLD"; break;
++  case 0x85:   *Name = "HARD_RESET"; break;
++  case 0x86:   *Name = "RESIN_N"; break;
++  case 0x87:   *Name = "KPDPWR_N"; break;
++  case 0x202:
++  case 0x18A0:
++  case 0x2763:
++  case 0x31C2:
++  case 0x71C2:
++  case 0x8732: *Name = "USB_CHARGER"; break;
++  case 0x621:  *Name = "RTC_ALARM"; break;
++  case 0x640:  *Name = "SMPL"; break;
++  default:     *Name = "OTHER"; break;
++  }
++  return EFI_SUCCESS;
++}
++
++/**
++  Return TRUE when the PON trigger is one of the PMK8550 USB/DC charger
++  trigger codes decoded from the stock pmic-pon-log trigger table.
++**/
++BOOLEAN
++EFIAPI
++UniXNUUkePonIsCharger (
++  IN UINT32  Trigger
++  )
++{
++  switch (Trigger) {
++  case 0x202:
++  case 0x18A0:
++  case 0x2763:
++  case 0x31C2:
++  case 0x71C2:
++  case 0x8732:
++    return TRUE;
++  default:
++    return FALSE;
++  }
++}
++
++typedef struct {
++  UINT32  Magic;
++  UINT32  Attempts;
++  UINT32  Version;
++  UINT32  Apids;
++  INT32   PonApid;
++  INT32   GpioApid;
++  UINT32  InitOk;
++  UINT32  GpioReady;
++  UINT32  ArmPonRc;
++  UINT32  ArmGpioRc;
++  UINT32  ReadPonRc;
++  UINT32  ReadGpioRc;
++  UINT32  Polls;
++  UINT32  Queue;
++  UINT32  Installed;
++  UINT32  LastRaw;
++} UKE_BUTTONS_DIAG_MIN;
++
++/**
++  Read the live hardware button state without waiting for UkeButtonsDxe's
++  edge-triggered key queue.  Bit 0 is POWER, bit 1 is volume-up (active low on
++  PMXR2230 GPIO6), bit 2 is volume-down.  Observer reads are read-only and do
++  not disturb the PMIC.
++**/
++UINT8
++EFIAPI
++UniXNUUkeRawKeys (
++  VOID
++  )
++{
++  STATIC INTN   PonApid  = -2;
++  STATIC INTN   GpioApid = -2;
++  UINT8         Pon = 0;
++  UINT8         Gpio = 0xFF;
++  UINT8         Raw = 0;
++  BOOLEAN       PonOk = FALSE;
++  BOOLEAN       GpioOk = FALSE;
++
++  if (PonApid == -2) {
++    PonApid = UkePonFindApid (UKE_PON_PMIC_PPID);
++  }
++  if (GpioApid == -2) {
++    GpioApid = UkePonFindApid (UKE_GPIO_PMIC_PPID);
++  }
++  if ((PonApid >= 0) && (UkePonRead8 (PonApid, UKE_PMIC_RT_STS, &Pon) == 0)) {
++    PonOk = TRUE;
++    if ((Pon & 0x80U) != 0) {
++      Raw |= 0x01U;
++    }
++    if ((Pon & 0x40U) != 0) {
++      Raw |= 0x04U;
++    }
++  }
++  if ((GpioApid >= 0) && (UkePonRead8 (GpioApid, UKE_PMIC_RT_STS, &Gpio) == 0)) {
++    GpioOk = TRUE;
++    if ((Gpio & 0x01U) == 0) {
++      Raw |= 0x02U;
++    }
++  }
++  if (!PonOk && !GpioOk) {
++    UKE_BUTTONS_DIAG_MIN  *Diag = (UKE_BUTTONS_DIAG_MIN *)(UINTN)0xA7606000ULL;
++    if (Diag->Magic == 0x314E5442U) {
++      Raw = (UINT8)Diag->LastRaw;
++    }
++  }
++  return Raw;
++}
++
++/**
++  Reset the SoC through PSCI without drawing a diagnostic banner.  Used by
++  charger-mode key combinations (for example POWER + volume-down -> ABL
++  fastboot) where the screen must stay clean.
++**/
++VOID
++EFIAPI
++UniXNUUkePsciReset (
++  VOID
++  )
++{
++  ARM_MONITOR_ARGS  Args;
++  UINTN             Daif;
++
++  ZeroMem (&Args, sizeof (Args));
++  Args.Arg0 = UKE_PSCI_SYSTEM_RESET;
++  Args.Arg1 = 0;
++  __asm__ volatile ("mrs %0, daif" : "=r" (Daif));
++  __asm__ volatile ("msr daifset, #0xf\n\tdsb sy\n\tisb" ::: "memory");
++  ArmMonitorCall (&Args);
++  __asm__ volatile ("msr daif, %0" :: "r" (Daif));
++}
++
++STATIC
++VOID
++UkeMenuDiagWrite (
++  IN UINT8   Action,
++  IN UINT32  Stage,
++  IN UINT64  Ret0,
++  IN UINT64  Ret1
++  )
++{
++  UKE_MENU_RESET_DIAG  *Diag = (UKE_MENU_RESET_DIAG *)(UINTN)UKE_RESET_DIAG_ADDR;
++
++  ZeroMem (Diag, sizeof (*Diag));
++  Diag->Action  = Action;
++  Diag->Stage   = Stage;
++  Diag->Apid    = -1;
++  Diag->BtnApid = -1;
++  Diag->Rc      = 0;
++  Diag->ScmRet0 = Ret0;
++  Diag->ScmRet1 = Ret1;
++  __asm__ volatile ("" ::: "memory");
++  Diag->Magic   = UKE_RESET_DIAG_MAGIC;
++}
++
++/**
++  Perform a menu-initiated power action (0x04 shutdown or 0x07 reset) using
++  plain PSCI calls.
++
++  On success SYSTEM_OFF never returns (power stays off) and SYSTEM_RESET
++  reboots immediately.  If the call returns, the failure is reported in
++  Ui->Notice without diagnostic banners.
++**/
++VOID
++EFIAPI
++UniXNUUkePowerAction (
++  IN OUT UNIXNU_UI  *Ui,
++  IN     UINT8      Action
++  )
++{
++  ARM_MONITOR_ARGS  Args;
++  UINTN             Daif;
++  UINT64            Fid;
++  UINT64            Ret0;
++  UINT64            Ret1;
++
++  Fid = (Action == 0x04) ? UKE_PSCI_SYSTEM_OFF : UKE_PSCI_SYSTEM_RESET;
++
++  UkeMenuDiagWrite (Action, 20, 0, 0);
++  ZeroMem (&Args, sizeof (Args));
++  Args.Arg0 = Fid;
++  Args.Arg1 = 0;
++  __asm__ volatile ("mrs %0, daif" : "=r" (Daif));
++  __asm__ volatile ("msr daifset, #0xf\n\tdsb sy\n\tisb" ::: "memory");
++  ArmMonitorCall (&Args);
++  __asm__ volatile ("msr daif, %0" :: "r" (Daif));
++
++  Ret0 = (UINT64)Args.Arg0;
++  Ret1 = (UINT64)Args.Arg1;
++  UkeMenuDiagWrite (Action, 21, Ret0, Ret1);
++
++  UnicodeSPrint (Ui->Notice, sizeof (Ui->Notice), L"Power action failed (%lx/%lx)", Ret0, Ret1);
++  UniXNUUiDrawStatus (Ui, 2, Ui->Notice);
++}
+\ No newline at end of file
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+index d83f19e..8df4913 100644
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -28,18 +28,23 @@
+   Toml.c
+   Ui.c
+   UiOcLike.c
++  UkeBacklight.c
++  UkePower.c
+   Volume.c
+ 
+ [Packages]
++  ArmPkg/ArmPkg.dec
+   MdePkg/MdePkg.dec
+   UniXNUPkg/UniXNUPkg.dec
+ 
+ [LibraryClasses]
++  ArmMonitorLib
+   BaseLib
+   BaseMemoryLib
+   DebugLib
+   DevicePathLib
+   FdtLib
++  IoLib
+   MemoryAllocationLib
+   PcdLib
+   PrintLib

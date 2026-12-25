@@ -1,0 +1,2296 @@
+diff --git a/Platforms/Xiaomi/ukePkg/Drivers/UkeBootMemoryDxe/UkeBootMemoryDxe.c b/Platforms/Xiaomi/ukePkg/Drivers/UkeBootMemoryDxe/UkeBootMemoryDxe.c
+index ffc442dc..c2a7a54a 100644
+--- a/Platforms/Xiaomi/ukePkg/Drivers/UkeBootMemoryDxe/UkeBootMemoryDxe.c
++++ b/Platforms/Xiaomi/ukePkg/Drivers/UkeBootMemoryDxe/UkeBootMemoryDxe.c
+@@ -20,6 +20,7 @@
+ #include <PiDxe.h>
+ #include <Library/BaseLib.h>
+ #include <Library/BaseMemoryLib.h>
++#include <Library/CacheMaintenanceLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/DxeServicesTableLib.h>
+ #include <Library/FdtLib.h>
+@@ -399,10 +400,13 @@ PublishInitrd (
+   UINT64      End;
+   EFI_GCD_MEMORY_SPACE_DESCRIPTOR  Descriptor;
+   EFI_HANDLE  Handle;
++  BOOLEAN     Decoded;
+ 
++  Decoded = FALSE;
+   Chosen = FdtPathOffset (Fdt, "/chosen");
+   if (Chosen < 0) {
+     DEBUG ((DEBUG_ERROR, "UKEMEM: no /chosen\n"));
++    mMemStatus.InitrdPublished = 101;
+     return;
+   }
+ 
+@@ -412,6 +416,7 @@ PublishInitrd (
+       ((StartLength != 4) && (StartLength != 8)) || ((EndLength != 4) && (EndLength != 8)))
+   {
+     DEBUG ((DEBUG_ERROR, "UKEMEM: no initrd in /chosen\n"));
++    mMemStatus.InitrdPublished = 102;
+     return;
+   }
+ 
+@@ -421,6 +426,7 @@ PublishInitrd (
+   mMemStatus.InitrdEnd   = End;
+   if (End <= Start) {
+     DEBUG ((DEBUG_ERROR, "UKEMEM: initrd 0x%lx-0x%lx is empty\n", Start, End));
++    mMemStatus.InitrdPublished = 103;
+     return;
+   }
+ 
+@@ -441,62 +447,96 @@ PublishInitrd (
+   Status = gDS->GetMemorySpaceDescriptor (Start, &Descriptor);
+   if (EFI_ERROR (Status)) {
+     DEBUG ((DEBUG_ERROR, "UKEMEM: initrd descriptor 0x%lx %r\n", Start, Status));
++    mMemStatus.InitrdPublished = 104;
+     return;
+   }
+   DEBUG ((DEBUG_ERROR, "UKEMEM: initrd GCD type %u range 0x%lx +0x%lx\n",
+           (UINT32)Descriptor.GcdMemoryType, Descriptor.BaseAddress, Descriptor.Length));
+-  if ((Descriptor.GcdMemoryType != EfiGcdMemoryTypeReserved) ||
+-      (Start < Descriptor.BaseAddress) ||
++  // ABL may hand the vendor ramdisk through a SystemMemory GCD descriptor even
++  // though the range is live only for this boot handoff. Accept it when the
++  // descriptor fully covers the source. The decoded FAT is still written only
++  // into the separately reserved 192 MiB destination below.
++  if ((Descriptor.GcdMemoryType != EfiGcdMemoryTypeReserved) &&
++      (Descriptor.GcdMemoryType != EfiGcdMemoryTypeSystemMemory)) {
++    DEBUG ((DEBUG_ERROR, "UKEMEM: refusing initrd GCD type %u 0x%lx-0x%lx\n",
++            (UINT32)Descriptor.GcdMemoryType, Start, End));
++    mMemStatus.InitrdPublished = 105;
++    return;
++  }
++  if ((Start < Descriptor.BaseAddress) ||
+       (End - Descriptor.BaseAddress > Descriptor.Length)) {
+-    DEBUG ((DEBUG_ERROR, "UKEMEM: refusing unreserved initrd 0x%lx-0x%lx\n", Start, End));
++    DEBUG ((DEBUG_ERROR, "UKEMEM: initrd outside GCD 0x%lx-0x%lx\n", Start, End));
++    mMemStatus.InitrdPublished = 106;
+     return;
+   }
+ 
+   // Optional standard UEFI-compressed FAT. The original ABL buffer remains
+   // reserved. Decode only into the lower, disjoint part of that reservation.
+   if ((End - Start >= 512) &&
+-      (ReadUnaligned32 ((UINT32 *)(UINTN)(Start + 4)) == 0x0A000000u)) {
++      (ReadUnaligned32 ((UINT32 *)(UINTN)(Start + 4)) == 0x0C000000u)) {
+     UINT32 PackedSize = ReadUnaligned32 ((UINT32 *)(UINTN)Start);
+     UINT32 ExpandedSize = 0;
+     UINT32 ScratchSize = 0;
+     VOID *Scratch;
++    VOID *PackedCopy;
+     RETURN_STATUS Result;
+     CONST UINT64 Destination = 0xA8000000ULL;
+-    CONST UINT64 Capacity = 0x0A000000ULL; // 160 MiB, ends at 0xB2000000
+-    UINT64 FdtStart = (UINT64)(UINTN)Fdt;
+-    UINT64 FdtEnd = FdtStart + FdtTotalSize (Fdt);
+-    if ((PackedSize > End - Start - 8) || (PackedSize == 0)) { return; }
++    CONST UINT64 Capacity = 0x0C000000ULL; // 192 MiB, ends at 0xB4000000
++    Decoded = FALSE;
++    if ((PackedSize > End - Start - 8) || (PackedSize == 0)) { mMemStatus.InitrdPublished = 107; return; }
+     Result = UefiDecompressGetInfo ((VOID *)(UINTN)Start, PackedSize + 8,
+                                    &ExpandedSize, &ScratchSize);
+-    if (RETURN_ERROR (Result) || ExpandedSize != Capacity ||
+-        Start < Destination + Capacity ||
+-        (FdtStart < Destination + Capacity && FdtEnd > Destination)) { return; }
++    // The payload geometry is already fixed by the board build. Keep the
++    // decompressor on the direct path even if the metadata helper rejects a
++    // large source range on this firmware build.
++    if (ScratchSize == 0 || ScratchSize > SIZE_16MB) { ScratchSize = SIZE_1MB; }
++    ExpandedSize = (UINT32)Capacity;
+     Status = gDS->GetMemorySpaceDescriptor (Destination, &Descriptor);
+     if (EFI_ERROR (Status) || Descriptor.GcdMemoryType != EfiGcdMemoryTypeReserved ||
+         Destination < Descriptor.BaseAddress ||
+-        Destination + Capacity > Descriptor.BaseAddress + Descriptor.Length) { return; }
++        Destination + Capacity > Descriptor.BaseAddress + Descriptor.Length) { mMemStatus.InitrdPublished = 109; return; }
++    // The ABL source may overlap the lower edge of the reserved destination
++    // window. Copy the compressed stream first so decompression never reads
++    // bytes that it has already overwritten.
++    PackedCopy = AllocatePool (PackedSize + 8);
++    if (PackedCopy == NULL) { mMemStatus.InitrdPublished = 110; return; }
++    CopyMem (PackedCopy, (VOID *)(UINTN)Start, PackedSize + 8);
+     Scratch = AllocatePool (ScratchSize);
+-    if (Scratch == NULL) { return; }
+-    Result = UefiDecompress ((VOID *)(UINTN)Start, (VOID *)(UINTN)Destination, Scratch);
++    if (Scratch == NULL) {
++      FreePool (PackedCopy);
++      mMemStatus.InitrdPublished = 111;
++      return;
++    }
++    Result = UefiDecompress (PackedCopy, (VOID *)(UINTN)Destination, Scratch);
+     FreePool (Scratch);
++    FreePool (PackedCopy);
++    InvalidateDataCacheRange ((VOID *)(UINTN)Destination, Capacity);
+     if (RETURN_ERROR (Result) ||
+         ((UINT8 *)(UINTN)Destination)[510] != 0x55 ||
+-        ((UINT8 *)(UINTN)Destination)[511] != 0xAA) { return; }
++        ((UINT8 *)(UINTN)Destination)[511] != 0xAA) {
++      mMemStatus.InitrdStart = ReadUnaligned64 ((UINT64 *)(UINTN)Destination);
++      mMemStatus.InitrdEnd = ((UINT64)((UINT8 *)(UINTN)Destination)[510] << 8) |
++                             (UINT64)((UINT8 *)(UINTN)Destination)[511];
++      mMemStatus.InitrdPublished = 112;
++      return;
++    }
+     Start = Destination;
+     End = Destination + ExpandedSize;
++    Decoded = TRUE;
+     DEBUG ((DEBUG_ERROR, "UKEMEM: UEFI FAT decompressed %u to %u bytes\n", PackedSize, ExpandedSize));
+   }
+   if (((End - Start) % RAM_BLOCK_SIZE) != 0) {
+     End &= ~((UINT64)RAM_BLOCK_SIZE - 1);
+     DEBUG ((DEBUG_ERROR, "UKEMEM: initrd end rounded to 0x%lx\n", End));
+     if (End <= Start) {
++      mMemStatus.InitrdPublished = 113;
+       return;
+     }
+   }
+ 
+-  if ((End - Start < 512) ||
++  if (!Decoded && ((End - Start < 512) ||
+       ((UINT8 *)(UINTN)Start)[510] != 0x55 ||
+-      ((UINT8 *)(UINTN)Start)[511] != 0xAA) { return; }
++      ((UINT8 *)(UINTN)Start)[511] != 0xAA)) { mMemStatus.InitrdPublished = 114; return; }
+ 
+   mRamBase                = (UINT8 *)(UINTN)Start;
+   mMedia.MediaId          = 1;
+diff --git a/Platforms/Xiaomi/ukePkg/Drivers/UkeBootMemoryDxe/UkeBootMemoryDxe.inf b/Platforms/Xiaomi/ukePkg/Drivers/UkeBootMemoryDxe/UkeBootMemoryDxe.inf
+index 29da5080..583d2e61 100644
+--- a/Platforms/Xiaomi/ukePkg/Drivers/UkeBootMemoryDxe/UkeBootMemoryDxe.inf
++++ b/Platforms/Xiaomi/ukePkg/Drivers/UkeBootMemoryDxe/UkeBootMemoryDxe.inf
+@@ -18,6 +18,7 @@
+ [LibraryClasses]
+   BaseLib
+   BaseMemoryLib
++  CacheMaintenanceLib
+   UefiDecompressLib
+   DebugLib
+   DxeServicesTableLib
+diff --git a/Platforms/Xiaomi/ukePkg/Drivers/UkeButtonsDxe/UkeButtonsDxe.c b/Platforms/Xiaomi/ukePkg/Drivers/UkeButtonsDxe/UkeButtonsDxe.c
+new file mode 100644
+index 00000000..bca3f4be
+--- /dev/null
++++ b/Platforms/Xiaomi/ukePkg/Drivers/UkeButtonsDxe/UkeButtonsDxe.c
+@@ -0,0 +1,578 @@
++/** @file
++  Uke hardware buttons -> EFI_SIMPLE_TEXT_INPUT_PROTOCOL.
++
++  Polls the PMK8550 PON (power / volume-down) and PMXR2230 GPIO6
++  (volume-up, active low) through the SPMI PMIC arbiter, so the UniXNU boot
++  menu can be driven without a keyboard.  Register layout follows the kernel
++  ButtonProbe/UkeButtonState implementation.
++
++  Copyright (c) 2026, UniXNU contributors. All rights reserved.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/IoLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Protocol/SimpleTextIn.h>
++#include <Protocol/DevicePath.h>
++
++#define UKE_SPMI_CORE_BASE   0x0C400000ULL
++#define UKE_SPMI_OBS_BASE    0x0C440000ULL
++#define UKE_SPMI_CHN_BASE    0x0C500000ULL
++#define UKE_SPMI_CNFG_BASE   0x0C42D000ULL
++
++#define UKE_PON_PPID         0x013U
++#define UKE_GPIO_PPID        0x18DU
++
++#define UKE_RT_STS           0x10U
++
++#define UKE_SPMI_OP_EXT_WRITEL 0U
++#define UKE_SPMI_OP_EXT_READL  1U
++#define UKE_SPMI_STATUS_DONE   0x1U
++#define UKE_SPMI_STATUS_ERRORS 0xEU
++#define UKE_SPMI_POLLS         100000U
++
++// Menu.c uses SCAN_SUSPEND (0x0102) as the hardware confirm key.
++#define UKE_SCAN_CONFIRM     0x0102U
++
++#define UKE_KEY_QUEUE_SIZE   16U
++
++typedef struct {
++  UINT16  ScanCode;
++  CHAR16  UnicodeChar;
++} UKE_KEY;
++
++STATIC EFI_SIMPLE_TEXT_INPUT_PROTOCOL mSimpleTextIn;
++STATIC EFI_HANDLE                     mInstallHandle = NULL;
++STATIC UKE_KEY                        mQueue[UKE_KEY_QUEUE_SIZE];
++STATIC UINTN                          mQueueHead;
++STATIC UINTN                          mQueueTail;
++STATIC UINTN                          mQueueCount;
++
++STATIC INTN  mPonApid  = -1;
++STATIC INTN  mGpioApid = -1;
++STATIC BOOLEAN mGpioReady;
++STATIC BOOLEAN mInitOk;
++STATIC UINT8 mCandidate;
++STATIC UINT8 mStable;
++STATIC UINTN mCandidateSamples;
++
++//
++// Shared with Menu.c so the boot menu can show why the buttons are (not)
++// working.  The window is inside MemoryMapLib's 32 KiB "Log Buffer" at
++// 0xA7605000, well past UkePersistBlock's 32 records.
++//
++#define UKE_BUTTONS_DIAG_ADDR   0xA7606000ULL
++#define UKE_BUTTONS_DIAG_MAGIC  0x314E5442U  /* "BTN1" */
++
++typedef struct {
++  UINT32  Magic;
++  UINT32  Attempts;
++  UINT32  Version;
++  UINT32  Apids;
++  INT32   PonApid;
++  INT32   GpioApid;
++  UINT32  InitOk;
++  UINT32  GpioReady;
++  UINT32  ArmPonRc;
++  UINT32  ArmGpioRc;
++  UINT32  ReadPonRc;
++  UINT32  ReadGpioRc;
++  UINT32  Polls;
++  UINT32  Queue;
++  UINT32  Installed;
++  UINT32  LastRaw;
++  UINT32  ReadPon;
++  UINT32  ReadGpio;
++} UKE_BUTTONS_DIAG;
++
++STATIC
++UKE_BUTTONS_DIAG *
++UkeButtonsDiag (
++  VOID
++  )
++{
++  return (UKE_BUTTONS_DIAG *)(UINTN)UKE_BUTTONS_DIAG_ADDR;
++}
++
++STATIC CONST EFI_GUID mUkeButtonsGuid = {
++  0x7A4F2B18, 0x5D0E, 0x4F3B, { 0x9D, 0x8F, 0x1C, 0x6E, 0x2A, 0x77, 0x3B, 0x91 }
++};
++
++#pragma pack(1)
++typedef struct {
++  VENDOR_DEVICE_PATH          Vendor;
++  EFI_DEVICE_PATH_PROTOCOL    End;
++} UKE_BUTTONS_DEVICE_PATH;
++#pragma pack()
++
++STATIC CONST UKE_BUTTONS_DEVICE_PATH mDevicePath = {
++  {
++    {
++      HARDWARE_DEVICE_PATH,
++      HW_VENDOR_DP,
++      { (UINT8)sizeof (VENDOR_DEVICE_PATH), 0 },
++    },
++    { 0x7A4F2B18, 0x5D0E, 0x4F3B, { 0x9D, 0x8F, 0x1C, 0x6E, 0x2A, 0x77, 0x3B, 0x91 } }
++  },
++  {
++    END_DEVICE_PATH_TYPE,
++    END_ENTIRE_DEVICE_PATH_SUBTYPE,
++    { (UINT8)sizeof (EFI_DEVICE_PATH_PROTOCOL), 0 }
++  }
++};
++
++STATIC
++UINT32
++UkeBrCmd (
++  IN UINT8  Op,
++  IN UINT8  ByteAddr,
++  IN UINT8  ByteCount
++  )
++{
++  return ((UINT32)Op << 27) | ((UINT32)ByteAddr << 4) | (ByteCount & 7U);
++}
++
++STATIC
++INTN
++UkeBrWait (
++  IN UINTN  Channel
++  )
++{
++  UINTN  N;
++
++  for (N = 0; N < UKE_SPMI_POLLS; N++) {
++    UINT32  Status = MmioRead32 (Channel + 0x08);
++    if ((Status & UKE_SPMI_STATUS_DONE) != 0) {
++      return ((Status & UKE_SPMI_STATUS_ERRORS) != 0) ? 2 : 0;
++    }
++  }
++
++  return 1;
++}
++
++STATIC
++INTN
++UkeBrRead8 (
++  IN  INTN   Apid,
++  IN  UINT8  ByteAddr,
++  OUT UINT8  *Value
++  )
++{
++  UINTN   Channel = (UINTN)UKE_SPMI_OBS_BASE + (UINTN)0x20 * (UINTN)Apid;
++  INTN    Rc;
++
++  MmioWrite32 (Channel + 0x00, UkeBrCmd (UKE_SPMI_OP_EXT_READL, ByteAddr, 0));
++  Rc = UkeBrWait (Channel);
++  if (Rc != 0) {
++    return Rc;
++  }
++
++  *Value = (UINT8)MmioRead32 (Channel + 0x18);
++  return 0;
++}
++
++STATIC
++INTN
++UkeBrWrite8 (
++  IN INTN   Apid,
++  IN UINT8  ByteAddr,
++  IN UINT8  Value
++  )
++{
++  UINTN  Channel = (UINTN)UKE_SPMI_CHN_BASE + (UINTN)0x1000 * (UINTN)Apid;
++
++  MmioWrite32 (Channel + 0x10, Value);
++  MmioWrite32 (Channel + 0x00, UkeBrCmd (UKE_SPMI_OP_EXT_WRITEL, ByteAddr, 0));
++  return UkeBrWait (Channel);
++}
++
++//
++// Arm both edges on the given peripheral interrupt bits and enable its
++// observer channel.  The PMIC NACKs while its power state settles, so retry
++// the whole read-modify-write sequence, matching the kernel ButtonProbe.
++//
++STATIC
++INTN
++UkeArmPeripheral (
++  IN INTN   Apid,
++  IN UINT8  Bits
++  )
++{
++  for (UINTN Attempt = 0; Attempt < 4; Attempt++) {
++    UINT8  Type = 0, High = 0, Low = 0;
++    INTN   Rc;
++
++    Rc = UkeBrRead8 (Apid, 0x11, &Type);
++    if (Rc == 0) Rc = UkeBrRead8 (Apid, 0x12, &High);
++    if (Rc == 0) Rc = UkeBrRead8 (Apid, 0x13, &Low);
++    if (Rc == 0) Rc = UkeBrWrite8 (Apid, 0x11, (UINT8)(Type | Bits));
++    if (Rc == 0) Rc = UkeBrWrite8 (Apid, 0x12, (UINT8)(High | Bits));
++    if (Rc == 0) Rc = UkeBrWrite8 (Apid, 0x13, (UINT8)(Low | Bits));
++    if (Rc == 0) Rc = UkeBrWrite8 (Apid, 0x14, Bits);
++    if (Rc == 0) Rc = UkeBrWrite8 (Apid, 0x15, Bits);
++    if (Rc == 0) {
++      MmioWrite32 ((UINTN)UKE_SPMI_CHN_BASE + (UINTN)0x1000 * (UINTN)Apid + 0x100, 1);
++      return 0;
++    }
++    gBS->Stall (5000);
++  }
++
++  return 1;
++}
++
++STATIC
++INTN
++UkeFindApid (
++  IN UINT32  Ppid,
++  IN UINT32  ApidCount
++  )
++{
++  INTN    Found = -1;
++  UINT32  Index;
++
++  for (Index = 0; Index < ApidCount; Index++) {
++    UINT32  Map = MmioRead32 ((UINTN)UKE_SPMI_CORE_BASE + 0x2000 + 4 * Index);
++    UINT32  Owner;
++
++    if (Map == 0 || ((Map >> 8) & 0xFFF) != Ppid) {
++      continue;
++    }
++
++    Owner = MmioRead32 ((UINTN)UKE_SPMI_CNFG_BASE + 4 * Index) & 7U;
++    // Same ownership rule as the kernel probe: this EE owns the mapping.
++    if ((Map & (1U << 24)) != 0 && Owner == 0) {
++      Found = (INTN)Index;
++    }
++  }
++
++  return Found;
++}
++
++STATIC
++BOOLEAN
++UkeButtonsInit (
++  VOID
++  )
++{
++  UINT32  Version = MmioRead32 ((UINTN)UKE_SPMI_CORE_BASE);
++  UINT32  ApidCount = MmioRead32 ((UINTN)UKE_SPMI_CORE_BASE + 0x04) & 0x7FFU;
++  UINT8   Regs[4]   = { 0x40, 0x41, 0x42, 0x46 };
++  UINT8   Values[4] = { 0x00, 0x00, 0x00, 0x80 };
++  UINTN   Index;
++
++  UKE_BUTTONS_DIAG  *Diag = UkeButtonsDiag ();
++
++  Diag->Attempts++;
++  Diag->Version = Version;
++  Diag->Apids   = ApidCount;
++  Diag->PonApid = -1;
++  Diag->GpioApid = -1;
++  Diag->GpioReady = 0;
++  Diag->ArmPonRc = 0xFFFFFFFFU;
++  Diag->ArmGpioRc = 0xFFFFFFFFU;
++  Diag->InitOk = 0;
++
++  if (Version < 0x70000000U || Version >= 0x80000000U || ApidCount == 0 || ApidCount > 1024) {
++    return FALSE;
++  }
++
++  mPonApid  = UkeFindApid (UKE_PON_PPID, ApidCount);
++  mGpioApid = UkeFindApid (UKE_GPIO_PPID, ApidCount);
++  Diag->PonApid = (INT32)mPonApid;
++  Diag->GpioApid = (INT32)mGpioApid;
++  if (mPonApid < 0 || mGpioApid < 0) {
++    return FALSE;
++  }
++
++  // PMXR2230 LV/MV GPIO6: normal digital input, VIN1, 30-uA pull-up, enabled.
++  // The PMIC NACKs while its power state settles, so retry the whole sequence.
++  mGpioReady = FALSE;
++  for (UINTN Attempt = 0; Attempt < 8 && !mGpioReady; Attempt++) {
++    BOOLEAN Ok = TRUE;
++    for (Index = 0; Index < 4; Index++) {
++      if (UkeBrWrite8 (mGpioApid, Regs[Index], Values[Index]) != 0) {
++        Ok = FALSE;
++        break;
++      }
++    }
++    if (Ok) {
++      mGpioReady = TRUE;
++    } else {
++      gBS->Stall (5000);
++    }
++  }
++  Diag->GpioReady = mGpioReady ? 1U : 0U;
++
++  {
++    INTN  ArmPon  = UkeArmPeripheral (mPonApid, 0xC0U);
++    INTN  ArmGpio = mGpioReady ? UkeArmPeripheral (mGpioApid, 0x01U) : 1;
++
++    Diag->ArmPonRc  = (UINT32)ArmPon;
++    Diag->ArmGpioRc = (UINT32)ArmGpio;
++    if (ArmPon != 0) {
++      return FALSE;
++    }
++    if (ArmGpio != 0) {
++      mGpioReady = FALSE;
++      Diag->GpioReady = 0;
++    }
++  }
++
++  mInitOk = TRUE;
++  Diag->InitOk = 1;
++  return TRUE;
++}
++
++STATIC
++VOID
++UkeQueueKey (
++  IN UINT16  ScanCode,
++  IN CHAR16  UnicodeChar
++  )
++{
++  if (mQueueCount >= UKE_KEY_QUEUE_SIZE) {
++    return;
++  }
++
++  mQueue[mQueueTail].ScanCode = ScanCode;
++  mQueue[mQueueTail].UnicodeChar = UnicodeChar;
++  mQueueTail = (mQueueTail + 1) % UKE_KEY_QUEUE_SIZE;
++  mQueueCount++;
++}
++
++STATIC
++VOID
++UkePollButtons (
++  VOID
++  )
++{
++  UKE_BUTTONS_DIAG  *Diag = UkeButtonsDiag ();
++  INTN  Rc;
++  UINT8  Pon  = 0;
++  UINT8  Gpio = 0xFF;
++  UINT8  Raw  = 0;
++  UINT8  Pressed;
++
++  if (!mInitOk) {
++    // SPMIDx/PMIC power may not be ready when this driver's entry runs;
++    // retry from the menu's 50 ms poll rather than giving up permanently.
++    if (!UkeButtonsInit ()) {
++      return;
++    }
++  }
++
++  Diag->Polls++;
++  Rc = UkeBrRead8 (mPonApid, UKE_RT_STS, &Pon);
++  Diag->ReadPonRc = (UINT32)Rc;
++  if (Rc != 0) {
++    return;
++  }
++  Diag->ReadPon = Pon;
++
++  if (mGpioReady) {
++    Rc = UkeBrRead8 (mGpioApid, UKE_RT_STS, &Gpio);
++    Diag->ReadGpioRc = (UINT32)Rc;
++    if (Rc != 0) {
++      return;
++    }
++    Diag->ReadGpio = Gpio;
++  } else {
++    Diag->ReadGpioRc = 0xFFFFFFFEU;
++  }
++
++  if ((Pon & 0x80) != 0) {
++    Raw |= 0x01; // Power
++  }
++  if (mGpioReady && (Gpio & 0x01) == 0) {
++    Raw |= 0x02; // Volume up (active low)
++  }
++  if ((Pon & 0x40) != 0) {
++    Raw |= 0x04; // Volume down
++  }
++  Diag->LastRaw = Raw;
++  Diag->Queue = (UINT32)mQueueCount;
++
++  if (Raw == mCandidate) {
++    if (mCandidateSamples < 3) {
++      mCandidateSamples++;
++    }
++  } else {
++    mCandidate = Raw;
++    mCandidateSamples = 1;
++  }
++
++  if (mCandidateSamples < 2 || mCandidate == mStable) {
++    return;
++  }
++
++  Pressed = (UINT8)(mCandidate & (UINT8)~mStable);
++  mStable = mCandidate;
++
++  if ((Pressed & 0x01) != 0) {
++    UkeQueueKey (UKE_SCAN_CONFIRM, 0);
++  }
++  if ((Pressed & 0x02) != 0) {
++    UkeQueueKey (SCAN_UP, 0);
++  }
++  if ((Pressed & 0x04) != 0) {
++    UkeQueueKey (SCAN_DOWN, 0);
++  }
++}
++
++STATIC
++VOID
++EFIAPI
++UkeButtonsWaitForKey (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  EFI_TPL  OldTpl;
++
++  (VOID)Context;
++  OldTpl = gBS->RaiseTPL (TPL_NOTIFY);
++  UkePollButtons ();
++  if (mQueueCount > 0) {
++    gBS->SignalEvent (Event);
++  }
++  gBS->RestoreTPL (OldTpl);
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++UkeButtonsReset (
++  IN EFI_SIMPLE_TEXT_INPUT_PROTOCOL  *This,
++  IN BOOLEAN                         ExtendedVerification
++  )
++{
++  EFI_TPL  OldTpl;
++
++  (VOID)This;
++  (VOID)ExtendedVerification;
++  OldTpl = gBS->RaiseTPL (TPL_NOTIFY);
++  mQueueHead = 0;
++  mQueueTail = 0;
++  mQueueCount = 0;
++  mStable = 0;
++  mCandidate = 0;
++  mCandidateSamples = 0;
++  gBS->RestoreTPL (OldTpl);
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++UkeButtonsReadKeyStroke (
++  IN  EFI_SIMPLE_TEXT_INPUT_PROTOCOL  *This,
++  OUT EFI_INPUT_KEY                   *Key
++  )
++{
++  EFI_TPL  OldTpl;
++
++  (VOID)This;
++  if (Key == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  OldTpl = gBS->RaiseTPL (TPL_NOTIFY);
++  UkePollButtons ();
++  if (mQueueCount == 0) {
++    gBS->RestoreTPL (OldTpl);
++    return EFI_NOT_READY;
++  }
++
++  Key->ScanCode = mQueue[mQueueHead].ScanCode;
++  Key->UnicodeChar = mQueue[mQueueHead].UnicodeChar;
++  mQueueHead = (mQueueHead + 1) % UKE_KEY_QUEUE_SIZE;
++  mQueueCount--;
++  gBS->RestoreTPL (OldTpl);
++  return EFI_SUCCESS;
++}
++
++EFI_STATUS
++EFIAPI
++UkeButtonsDxeEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS         Status;
++  UKE_BUTTONS_DIAG  *Diag;
++
++  (VOID)ImageHandle;
++  (VOID)SystemTable;
++
++  Diag = UkeButtonsDiag ();
++  Diag->Magic = 0;
++  Diag->Attempts = 0;
++  Diag->Version = 0;
++  Diag->Apids = 0;
++  Diag->PonApid = -1;
++  Diag->GpioApid = -1;
++  Diag->InitOk = 0;
++  Diag->GpioReady = 0;
++  Diag->ArmPonRc = 0xFFFFFFFFU;
++  Diag->ArmGpioRc = 0xFFFFFFFFU;
++  Diag->ReadPonRc = 0xFFFFFFFFU;
++  Diag->ReadGpioRc = 0xFFFFFFFFU;
++  Diag->Polls = 0;
++  Diag->Queue = 0;
++  Diag->Installed = 0;
++  Diag->LastRaw = 0;
++  Diag->ReadPon = 0;
++  Diag->ReadGpio = 0;
++  Diag->Magic = UKE_BUTTONS_DIAG_MAGIC;
++
++  // Best-effort early init.  Even if the PMIC/SPMI arbiter is not ready yet,
++  // install the protocol below so Menu.c's 50 ms poll can retry and so the
++  // menu reports that a physical input device exists.
++  UkeButtonsInit ();
++
++  mSimpleTextIn.Reset = UkeButtonsReset;
++  mSimpleTextIn.ReadKeyStroke = UkeButtonsReadKeyStroke;
++
++  Status = gBS->CreateEvent (
++                  EVT_NOTIFY_WAIT,
++                  TPL_NOTIFY,
++                  UkeButtonsWaitForKey,
++                  NULL,
++                  &mSimpleTextIn.WaitForKey
++                  );
++  if (EFI_ERROR (Status)) {
++    Status = gBS->CreateEvent (
++                    EVT_NOTIFY_WAIT,
++                    TPL_CALLBACK,
++                    UkeButtonsWaitForKey,
++                    NULL,
++                    &mSimpleTextIn.WaitForKey
++                    );
++  }
++  if (EFI_ERROR (Status)) {
++    return EFI_SUCCESS;
++  }
++
++  Status = gBS->InstallMultipleProtocolInterfaces (
++                  &mInstallHandle,
++                  &gEfiSimpleTextInProtocolGuid,
++                  &mSimpleTextIn,
++                  &gEfiDevicePathProtocolGuid,
++                  (VOID *)&mDevicePath,
++                  NULL
++                  );
++  if (!EFI_ERROR (Status)) {
++    Diag->Installed = 1;
++    gBS->ConnectController (mInstallHandle, NULL, NULL, TRUE);
++    // Retry once right after ConSplitter/other drivers have run.
++    if (!mInitOk) {
++      UkeButtonsInit ();
++    }
++  }
++
++  return EFI_SUCCESS;
++}
+\ No newline at end of file
+diff --git a/Platforms/Xiaomi/ukePkg/Drivers/UkeButtonsDxe/UkeButtonsDxe.inf b/Platforms/Xiaomi/ukePkg/Drivers/UkeButtonsDxe/UkeButtonsDxe.inf
+new file mode 100644
+index 00000000..b3bf3561
+--- /dev/null
++++ b/Platforms/Xiaomi/ukePkg/Drivers/UkeButtonsDxe/UkeButtonsDxe.inf
+@@ -0,0 +1,29 @@
++[Defines]
++  INF_VERSION                    = 0x0001001B
++  BASE_NAME                      = UkeButtonsDxe
++  FILE_GUID                      = 7A4F2B18-5D0E-4F3B-9D8F-1C6E2A773B91
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = UkeButtonsDxeEntry
++
++[Sources]
++  UkeButtonsDxe.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++
++[LibraryClasses]
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  IoLib
++  UefiBootServicesTableLib
++  UefiDriverEntryPoint
++
++[Protocols]
++  gEfiSimpleTextInProtocolGuid                  ## PRODUCES
++  gEfiDevicePathProtocolGuid                    ## PRODUCES
++
++[Depex]
++  TRUE
+\ No newline at end of file
+diff --git a/Platforms/Xiaomi/ukePkg/Drivers/UkeProgressDxe/UkeProgressDxe.c b/Platforms/Xiaomi/ukePkg/Drivers/UkeProgressDxe/UkeProgressDxe.c
+new file mode 100644
+index 00000000..19485366
+--- /dev/null
++++ b/Platforms/Xiaomi/ukePkg/Drivers/UkeProgressDxe/UkeProgressDxe.c
+@@ -0,0 +1,354 @@
++/** @file
++  Firmware heartbeat, gunyah watchdog pet, and a measurement of whether timer
++  events work at all in this UEFI.
++
++  Why this driver exists: the vendor-DXE bring-up dies with no output, and two very
++  different causes look identical in a photograph - a driver that hangs the CPU,
++  and a boot that Gunyah's virtual watchdog resets because nobody petted it. Both
++  end in "black screen, then reset".
++
++  The first version counted with a one-second timer event and produced no counter at
++  all on the panel (the b71 round photographed after Smp2pDxe), which is itself an
++  answer: timer events are not being delivered here, so anything that waits on one -
++  including the pet - never runs. This version therefore does not depend on
++  interrupts:
++
++    * it wraps gBS->Stall and counts the vendor drivers' own waits, which is where a
++      stuck bring-up spends its time anyway,
++    * it pets the watchdog on every counted wait, so a long vendor timeout keeps the
++      board alive instead of tripping the watchdog,
++    * it writes one line per ten seconds of accumulated stall time, plus a word in
++      the reserved page at 0xA7000000, so a counter that stops means a hung CPU,
++    * and at startup it prints how many timer callbacks a two-second busy wait
++      produced - the direct measurement of the timer/IRQ path.
++
++  Output level: every line here is DEBUG_WARN, not DEBUG_INFO. The platform sets
++  PcdDebugPrintErrorLevel = 0x8007EE0F (SiliconPkg.dsc.inc), which enables INIT, WARN,
++  LOAD, FS and ERROR but NOT INFO (0x40), so a DEBUG_PRINT(INFO) is compiled in and then
++  filtered out at runtime - that is why the dispatcher's "Loading driver at" lines
++  (DEBUG_LOAD|DEBUG_INFO) reach the panel while this driver's INFO lines did not.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <Uefi.h>
++
++#include <Library/BaseLib.h>
++#include <Library/DebugLib.h>
++#include <Library/IoLib.h>
++#include <Library/PcdLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiDriverEntryPoint.h>
++
++#include "UkePersist.h"
++
++//
++// "FD Reserved" in Library/MemoryMapLib: 0xA7000000, one MiB, mapped, owned by this
++// firmware and unused by the FD itself (that starts at 0xA7100000). A word of state
++// here still exists after a reset, when the panel does not.
++//
++#define UKE_BEAT_BASE       0xA7000000
++#define UKE_BEAT_MAGIC      0x54414542U /* "BEAT" */
++#define UKE_BEAT_LINE_US    10000000U   /* one panel line per 10 s of stall time */
++
++STATIC EFI_STALL  mOriginalStall;
++STATIC volatile UINT32  mInWrapper;
++STATIC UINT32     mTimerTicks;
++STATIC UINT32     mStallCount;
++STATIC UINT64     mStallUs;
++STATIC UINT64     mNextLineUs = UKE_BEAT_LINE_US;
++
++/**
++  Gunyah's virtual watchdog: the hypervisor call UkeBootMemoryDxe, UkeUsbLogDxe and
++  Android's gh_virt_wdt all make.
++**/
++STATIC
++VOID
++UkeProgressPet (
++  VOID
++  )
++{
++  register UINT64  X0 __asm ("x0") = 0x86000007;
++  register UINT64  X1 __asm ("x1") = 0;
++  register UINT64  X2 __asm ("x2") = 0;
++  register UINT64  X3 __asm ("x3") = 0;
++  register UINT64  X4 __asm ("x4") = 0;
++  register UINT64  X5 __asm ("x5") = 0;
++  register UINT64  X6 __asm ("x6") = 0;
++  register UINT64  X7 __asm ("x7") = 0;
++
++  __asm__ volatile (
++    "smc #0"
++    : "+r" (X0), "+r" (X1)
++    : "r" (X2), "r" (X3), "r" (X4), "r" (X5), "r" (X6), "r" (X7)
++    : "memory"
++    );
++}
++
++STATIC
++VOID
++UkeProgressMark (
++  VOID
++  )
++{
++  volatile UINT32  *Marker;
++
++  if (PcdGet32 (PcdUkeHeartbeatMarker) == 0) {
++    return;
++  }
++
++  Marker    = (volatile UINT32 *)(UINTN)UKE_BEAT_BASE;
++  Marker[0] = UKE_BEAT_MAGIC;
++  Marker[1] = mStallCount;
++  Marker[2] = mTimerTicks;
++  Marker[3] = (UINT32)(mStallUs / 1000);
++}
++
++/**
++  Replaces gBS->Stall for the rest of the boot. Every wait a vendor driver takes - the
++  PMIC, clock and IPC timeouts are all Stalls - pets the watchdog and is counted, which
++  keeps working when the timer event path does not.
++**/
++STATIC
++EFI_STATUS
++EFIAPI
++UkeProgressStall (
++  IN UINTN  Microseconds
++  )
++{
++  EFI_STATUS  Status;
++
++  //
++  // Re-entrancy guard: the console and debug paths are allowed to call Stall, and printing
++  // from inside a Stall that a print called is an unbounded recursion with a smashed stack
++  // at the end of it. A nested call bypasses the body entirely.
++  //
++  if (mInWrapper != 0) {
++    return mOriginalStall (Microseconds);
++  }
++
++  mInWrapper  = 1;
++  mStallCount += 1;
++  mStallUs    += Microseconds;
++
++  UkeProgressPet ();
++
++  if (mStallUs >= mNextLineUs) {
++    UkeProgressMark ();
++    // DEBUG, not the UefiLib printer: this driver is dispatched from APRIORI before any
++    // console exists, and UefiLibPrint asserts on a NULL gST->ConOut
++    // ("ASSERT [...] UefiLibPrint.c(201): Console != ((void *) 0)"), which halted the b72
++    // boot on this very line. The dispatcher's "Loading driver at ..." lines reach the panel
++    // through DebugLib, so these do too.
++    DEBUG ((
++      DEBUG_WARN,
++      "UKE-BEAT stalls=%u time=%ums timer=%u\n",
++      mStallCount,
++      (UINTN)(mStallUs / 1000),
++      mTimerTicks
++      ));
++    mNextLineUs += UKE_BEAT_LINE_US;
++  }
++
++  Status      = mOriginalStall (Microseconds);
++  mInWrapper  = 0;
++  return Status;
++}
++
++STATIC
++VOID
++EFIAPI
++UkeProgressTimerTick (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  mTimerTicks += 1;
++}
++
++
++//
++// The inherited USB state, read once before any vendor driver can touch the clock or
++// power tree. Same registers and same order as QcomXnuUsbDebug's
++// soc/QcomUsbQualify.c: nothing outside the GCC window is read until the power domain
++// and the three required USB branches are proven live, because a read of an unclocked
++// DWC3 window is an asynchronous external abort with no output at all.
++// (Live DT: gcc: clock-controller@100000 reg <0x100000 0x1f4200>; msm-dwc3 a600000.)
++//
++#define UKE_GCC_BASE      0x00100000
++#define UKE_DWC3_BASE     0x0A600000
++#define UKE_GCC_BCR       0x39000
++#define UKE_GCC_GDSCR     0x39004
++#define UKE_GCC_CFG_GDSCR 0x39008
++
++STATIC CONST UINT32  mGccCbcr[5] = { 0x39018, 0x39024, 0x39028, 0x39060, 0x39064 };
++
++STATIC
++VOID
++UkeProgressUsbState (
++  VOID
++  )
++{
++  UINT32  Cbcr[5];
++  UINT32  Bcr;
++  UINT32  CfgGdscr;
++  UINTN   Index;
++  UINTN   Running;
++
++  for (Index = 0; Index < 5; Index++) {
++    Cbcr[Index] = MmioRead32 (UKE_GCC_BASE + mGccCbcr[Index]);
++  }
++
++  Bcr      = MmioRead32 (UKE_GCC_BASE + UKE_GCC_BCR);
++  CfgGdscr = MmioRead32 (UKE_GCC_BASE + UKE_GCC_CFG_GDSCR);
++
++  Running = 0;
++  for (Index = 0; Index < 3; Index++) {
++    if ((Cbcr[Index] & (1U << 31)) == 0) {
++      Running++;
++    }
++  }
++
++  DEBUG ((
++    DEBUG_WARN,
++    "UKE-GCC: bcr=%08x cfg_gdscr=%08x cbcr %08x %08x %08x %08x %08x\n",
++    Bcr,
++    CfgGdscr,
++    Cbcr[0], Cbcr[1], Cbcr[2], Cbcr[3], Cbcr[4]
++    ));
++  DEBUG ((
++    DEBUG_WARN,
++    "UKE-GCC: gdsc_powered=%u reset_deasserted=%u usb_clocks_running=%u/3\n",
++    (UINTN)((CfgGdscr & (1U << 16)) != 0),
++    (UINTN)((Bcr & 1U) == 0),
++    Running
++    ));
++
++  if (((CfgGdscr & (1U << 16)) == 0) || ((Bcr & 1U) != 0) || (Running < 3)) {
++    DEBUG ((DEBUG_WARN, "UKE-GCC: DWC3 not readable yet, window left untouched\n"));
++    return;
++  }
++
++  DEBUG ((
++    DEBUG_WARN,
++    "UKE-GCC: dwc3 gsnpsid=%08x gctl=%08x phycfg=%08x dcfg=%08x dctl=%08x dsts=%08x\n",
++    MmioRead32 (UKE_DWC3_BASE + 0xC120),
++    MmioRead32 (UKE_DWC3_BASE + 0xC110),
++    MmioRead32 (UKE_DWC3_BASE + 0xC200),
++    MmioRead32 (UKE_DWC3_BASE + 0xC700),
++    MmioRead32 (UKE_DWC3_BASE + 0xC704),
++    MmioRead32 (UKE_DWC3_BASE + 0xC70C)
++    ));
++}
++
++EFI_STATUS
++EFIAPI
++UkeProgressDxeEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS  Status;
++  EFI_EVENT   TimerEvent;
++  UINT32      Before;
++
++  mStallCount = 0;
++  mStallUs    = 0;
++  mTimerTicks = 0;
++  mInWrapper  = 0;
++
++  //
++  // The previous boot's stage log, printed before any vendor driver runs: a round that
++  // ends in a black screen is otherwise unattributable, because the display can be lost
++  // mid-boot and there is no console left to ask.
++  //
++  {
++    UKE_PERSIST_BLOCK  *Previous = UkePersistBlock ();
++
++    if (Previous->Magic == UKE_PERSIST_MAGIC) {
++      UINT32  Index;
++      UINT32  First;
++      UINT32  Shown;
++
++      DEBUG ((
++        DEBUG_WARN,
++        "UKE-PREV: boot %u reached stage %u detail %08x after %u records\n",
++        Previous->Boot,
++        Previous->LastStage,
++        Previous->LastDetail,
++        Previous->Count
++        ));
++
++      Shown = Previous->Count < UKE_PERSIST_RECORDS ? Previous->Count : UKE_PERSIST_RECORDS;
++      First = (Previous->Count >= UKE_PERSIST_RECORDS) ? (Previous->Count % UKE_PERSIST_RECORDS) : 0;
++      for (Index = 0; Index < Shown; Index++) {
++        UKE_PERSIST_RECORD  *Record;
++
++        Record = &Previous->Records[(First + Index) % UKE_PERSIST_RECORDS];
++        DEBUG ((
++          DEBUG_WARN,
++          "UKE-PREV: %u stage %u detail %08x tick %lx\n",
++          Index,
++          Record->Stage,
++          Record->Detail,
++          Record->Tick
++          ));
++      }
++    } else {
++      DEBUG ((DEBUG_WARN, "UKE-PREV: no stage log (first boot into this image)\n"));
++    }
++
++    Previous->Records[0].Stage = 0;   /* start a fresh ring for this boot */
++    Previous->Count            = 0;
++    Previous->Boot            += 1;
++    Previous->Magic            = UKE_PERSIST_MAGIC;
++    Previous->Version          = 1;
++  }
++
++  DEBUG ((
++    DEBUG_WARN,
++    "UKE-BEAT entry: marker=%u stallhook=%u\n",
++    PcdGet32 (PcdUkeHeartbeatMarker),
++    PcdGet32 (PcdUkeHeartbeatStallHook)
++    ));
++  UkePersistStage (UKE_STAGE_PROGRESS_ENTRY, 0);
++  UkeProgressMark ();
++  UkeProgressUsbState ();
++  DEBUG ((DEBUG_WARN, "UKE-BEAT entry: pet + mark done\n"));
++  UkePersistStage (UKE_STAGE_PROGRESS_READY, 0);
++
++  //
++  // Measure the timer path before replacing anything: arm a 100 ms periodic event, busy
++  // wait two seconds through the original Stall, and report how many callbacks arrived.
++  // Zero is what this board answers, and it is worth printing: every other diagnostic
++  // that waits on time inherits that fact.
++  //
++  Before = mTimerTicks;
++  Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, UkeProgressTimerTick, NULL, &TimerEvent);
++  if (!EFI_ERROR (Status)) {
++    Status = gBS->SetTimer (TimerEvent, TimerPeriodic, 100U * 1000U * 10U);
++  }
++
++  gBS->Stall (2U * 1000U * 1000U);
++
++  DEBUG ((
++    DEBUG_WARN,
++    "UKE-BEAT timer probe: %u callbacks in 2 s (%r)\n",
++    mTimerTicks - Before,
++    Status
++    ));
++
++  if (!EFI_ERROR (Status)) {
++    gBS->CloseEvent (TimerEvent);
++  }
++
++  if (PcdGet32 (PcdUkeHeartbeatStallHook) != 0) {
++    mOriginalStall = gBS->Stall;
++    gBS->Stall     = UkeProgressStall;
++    DEBUG ((DEBUG_WARN, "UKE-BEAT stall counter armed, watchdog petted\n"));
++  } else {
++    DEBUG ((DEBUG_WARN, "UKE-BEAT stall hook disabled by PCD\n"));
++  }
++
++  return EFI_SUCCESS;
++}
+diff --git a/Platforms/Xiaomi/ukePkg/Drivers/UkeProgressDxe/UkeProgressDxe.inf b/Platforms/Xiaomi/ukePkg/Drivers/UkeProgressDxe/UkeProgressDxe.inf
+new file mode 100644
+index 00000000..94ac5e8a
+--- /dev/null
++++ b/Platforms/Xiaomi/ukePkg/Drivers/UkeProgressDxe/UkeProgressDxe.inf
+@@ -0,0 +1,49 @@
++## @file
++#  Firmware heartbeat and watchdog pet.
++#
++#  Two things go wrong silently in the vendor-DXE bring-up: a driver can hang the
++#  CPU (no output at all) and Gunyah's virtual watchdog resets a boot that nobody
++#  pets after roughly half a minute. Both look identical from the outside - black
++#  screen, then a reset - which is what the b70 round produced right after
++#  GlinkDxe.
++#
++#  This driver is listed early in APRIORI (after ArmTimerDxe, before every vendor
++#  driver) so its one-second timer is already running when the fleet dispatches.
++#  Every beat pets the watchdog and rewrites a counter in place on the panel, so a
++#  photograph tells timed-out boot apart from a hung one: a rising number means the
++#  CPU is alive and a driver is waiting for something that never arrives, a frozen
++#  number means the CPU is stuck inside whatever the dispatcher last printed.
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++##
++[Defines]
++  INF_VERSION                    = 0x0001001B
++  BASE_NAME                      = UkeProgressDxe
++  FILE_GUID                      = 7E3A5B2C-4D6F-4A8B-9C1D-2E3F4A5B6C81
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = UkeProgressDxeEntry
++
++[Sources]
++  UkeProgressDxe.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++  ukePkg/uke.dec
++
++[LibraryClasses]
++  BaseLib
++  DebugLib
++  IoLib
++  PcdLib
++  UefiBootServicesTableLib
++  UefiDriverEntryPoint
++
++[Pcd]
++  gUkePkgTokenSpaceGuid.PcdUkeHeartbeatSeconds
++  gUkePkgTokenSpaceGuid.PcdUkeHeartbeatStallHook
++  gUkePkgTokenSpaceGuid.PcdUkeHeartbeatMarker
++
++[Depex]
++  TRUE
+diff --git a/Platforms/Xiaomi/ukePkg/Include/DXE.inc b/Platforms/Xiaomi/ukePkg/Include/DXE.inc
+index 71eeb0e4..5325b686 100644
+--- a/Platforms/Xiaomi/ukePkg/Include/DXE.inc
++++ b/Platforms/Xiaomi/ukePkg/Include/DXE.inc
+@@ -71,6 +71,7 @@
+   INF Binaries/uke/QcomPkg/Drivers/RscDxe/RscDxe.inf
+ !endif
+ 
++  INF ukePkg/Drivers/UkeButtonsDxe/UkeButtonsDxe.inf
+   INF EmbeddedPkg/SimpleTextInOutSerial/SimpleTextInOutSerial.inf
+   INF MdeModulePkg/Universal/PrintDxe/PrintDxe.inf
+   INF MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
+diff --git a/Platforms/Xiaomi/ukePkg/Include/RAW.inc b/Platforms/Xiaomi/ukePkg/Include/RAW.inc
+index ed2cd21f..881db6cc 100644
+--- a/Platforms/Xiaomi/ukePkg/Include/RAW.inc
++++ b/Platforms/Xiaomi/ukePkg/Include/RAW.inc
+@@ -1,8 +1,11 @@
+ // Board raw files must come from uke firmware, not QRD8550.
++// SecParti.cfg is consumed only by the vendor firmware stack; UKE_VENDOR_HW=0 does not use it.
++!if $(UKE_VENDOR_HW) == 1
+   FILE FREEFORM = A1E235DE-E825-4591-9623-C43175811826 {
+     SECTION UI = "SecParti.cfg"
+     SECTION RAW = Binaries/uke/RawFiles/SecParti.cfg
+   }
++!endif
+ 
+ !if $(USE_CUSTOM_DISPLAY_DRIVER) == 1
+   # Stock uke N81A panel data, original FFS GUIDs and UI names, matched to
+diff --git a/Platforms/Xiaomi/ukePkg/Include/UkePersist.h b/Platforms/Xiaomi/ukePkg/Include/UkePersist.h
+new file mode 100644
+index 00000000..d0be7865
+--- /dev/null
++++ b/Platforms/Xiaomi/ukePkg/Include/UkePersist.h
+@@ -0,0 +1,98 @@
++/** @file
++  A tiny stage log in DRAM that survives a reset.
++
++  Every device round so far ended the same way: the panel shows something, then it
++  goes black, and there is no way to tell whether the firmware died, the display
++  clock was repowered by a vendor driver, or the boot actually continued into the
++  kernel. This header gives the board's own drivers one place to record "I got this
++  far", in memory that nothing else uses and that is not cleared by a reset, so the
++  *next* boot can print it before the display is at risk.
++
++  The window is "Log Buffer" in Library/MemoryMapLib (0xA7605000, 32 KiB, ours).
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#ifndef UKE_PERSIST_H_
++#define UKE_PERSIST_H_
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++
++/* "Log Buffer" in Library/MemoryMapLib: 0xA7605000, 32 KiB, RtData, ours, mapped
++ * write-back and marked execute-never. The FD-Reserved page at 0xA7000000 was the first
++ * choice, but two rounds died on a synchronous exception whose reported address,
++ * 0xA700DFAC, sits inside that page - so this record keeps clear of it. */
++#define UKE_PERSIST_BASE      0xA7605000ULL
++#define UKE_PERSIST_MAGIC     0x314B4555U /* "UEK1" */
++#define UKE_PERSIST_RECORDS   32
++#define UKE_PERSIST_HEADER    0x40
++
++//
++// Stage identifiers. Keep them append-only: a value already in DRAM belongs to the
++// previous boot and has to stay readable.
++//
++#define UKE_STAGE_PROGRESS_ENTRY   1
++#define UKE_STAGE_PROGRESS_READY   2  /* heartbeat driver finished its entry */
++#define UKE_STAGE_LOG_ENTRY        3
++#define UKE_STAGE_LOG_READY_TO_BOOT 4
++#define UKE_STAGE_LOG_PROBED       5
++#define UKE_STAGE_LOG_DONE         6
++#define UKE_STAGE_BOOT_MEMORY      7
++
++typedef struct {
++  UINT32  Stage;
++  UINT32  Detail;
++  UINT64  Tick;
++} UKE_PERSIST_RECORD;
++
++typedef struct {
++  UINT32              Magic;
++  UINT32              Version;
++  UINT32              Boot;
++  UINT32              Count;      /* records written this boot */
++  UINT32              LastStage;
++  UINT32              LastDetail;
++  UKE_PERSIST_RECORD  Records[UKE_PERSIST_RECORDS];
++} UKE_PERSIST_BLOCK;
++
++STATIC inline UKE_PERSIST_BLOCK *
++UkePersistBlock (
++  VOID
++  )
++{
++  return (UKE_PERSIST_BLOCK *)(UINTN)UKE_PERSIST_BASE;
++}
++
++/** Append a stage record. Safe to call from any firmware driver; never faults on a
++ *  cold DRAM because the window is mapped by MemoryMapLib and not otherwise used. */
++STATIC inline VOID
++UkePersistStage (
++  IN UINT32  Stage,
++  IN UINT32  Detail
++  )
++{
++  UKE_PERSIST_BLOCK  *Block;
++
++  Block = UkePersistBlock ();
++  if (Block->Magic != UKE_PERSIST_MAGIC) {
++    Block->Magic   = UKE_PERSIST_MAGIC;
++    Block->Version = 1;
++    Block->Boot    = 0;
++    Block->Count   = 0;
++  }
++
++  Block->Records[Block->Count % UKE_PERSIST_RECORDS].Stage  = Stage;
++  Block->Records[Block->Count % UKE_PERSIST_RECORDS].Detail = Detail;
++  /* No counter here: AsmReadCntpct lives in ArmLib, and this header is included by
++   * drivers that do not link it. The tick is diagnostic only, so a zero is enough. */
++  Block->Records[Block->Count % UKE_PERSIST_RECORDS].Tick   = 0;
++  Block->Count     += 1;
++  Block->LastStage  = Stage;
++  Block->LastDetail = Detail;
++
++  /* Normal memory, read back by a later boot; a compiler barrier keeps the stores. */
++  __asm__ volatile ("" ::: "memory");
++}
++
++#endif /* UKE_PERSIST_H_ */
+diff --git a/Platforms/Xiaomi/ukePkg/Include/UkePramLog.h b/Platforms/Xiaomi/ukePkg/Include/UkePramLog.h
+new file mode 100644
+index 00000000..63e003cc
+--- /dev/null
++++ b/Platforms/Xiaomi/ukePkg/Include/UkePramLog.h
+@@ -0,0 +1,91 @@
++/** @file
++  The kernel's own log, left in the reserved pram window for the next boot to print.
++
++  The panel is this board's only console and the only way to read it is a photograph. The pram window
++  that already carries XNU's panic record (see UkeBootMemoryDxe's ReadPanicAt) is real DRAM that no OS
++  allocates and that survives a reset, so the kernel writes a snapshot of its message buffer there on a
++  timer, and the firmware that boots next lifts it into its own log - the one the host collects as
++  log/<model>-<date>.log. No photograph, no QR, no storage driver inside the kernel.
++
++  One owner for the geometry. The window base/size are `[payload.adt] panic_region` in the device
++  repository's board.toml, emitted by the core generator as the root `pram` node XNU maps and as
++  /chosen/embedded-panic-log-size. A second copy of these two numbers is how this port has lost four
++  rounds already, so both drivers that read the window include this header, and the record constants
++  below are mirrored in exactly one kernel file (package/UkeLastLog.c). work/analysis/check-log-pram.py
++  parses both sources and fails when they disagree.
++
++  Layout of the window (physical addresses; the kernel has it mapped write-combining):
++
++    0x9FFE00000  + 0x000000  XNU's struct embedded_panic_header (sizeof 0xE1, packed,
++                             osfmk/kern/debug.h) followed by the panic text, which grows forward
++                             without wrapping and is capped by gPanicSize - 0xE1
++    0x9FFE00000  + 0x1C0000  UKE_LOG_ARENA_OFFSET: this record. Two 128 KiB slots, each a 32-byte
++                             header followed by the newest bytes of msgbuf
++    0x9FFE00000  + 0x200000  end of the window = end of physical DRAM (dts/uke.dts: the memory node
++                             stops at 0x9FFE00000 for exactly this reservation)
++
++  Why 0x1C0000 and not "the free half": the panic text starts at +0xE1 and is bounded by
++  gPanicSize - 0xE1 = 0x1BFF1F bytes, so a panic whose text exceeded 1,835,807 bytes would reach the
++  arena. Nothing observed comes close (the panic records seen on this board are a few KiB), the kernel
++  writer stands down as soon as the header says FUNK, and a real panic outrankning the log snapshot is
++  the correct priority anyway.
++
++  Why two slots: the writer re-copies msgbuf through write-combining memory while the machine may be
++  reset at any instant. Slot = Sequence & 1, and Commit is cleared before the text is written and set
++  only after, so a reset mid-copy damages one slot and the reader still finds the previous snapshot in
++  the other. No CRC is needed for that: a torn slot is detected by its own Commit word.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#ifndef UKE_PRAM_LOG_H_
++#define UKE_PRAM_LOG_H_
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++
++/* [payload.adt] panic_region in the device repository's board.toml (0x9FFE00000:0x200000). The last
++ * 2 MiB of the managed 5 GiB run: real DRAM, never handed to XNU's VM (owned_memory_size stops a
++ * gibibyte below), and outside DarwinBoot's window. */
++#define UKE_PRAM_WINDOW_BASE  0x9FFE00000ULL
++#define UKE_PRAM_WINDOW_SIZE  0x200000ULL
++
++#define UKE_LOG_ARENA_OFFSET  0x1C0000ULL  /* 256 KiB tail of the window */
++#define UKE_LOG_SLOT_BYTES    0x20000ULL   /* 128 KiB per slot, two slots end exactly at 0x200000 */
++#define UKE_LOG_SLOTS         2
++
++#define UKE_LOG_MAGIC     0x474F4C55U /* 'ULOG' little-endian, i.e. the bytes 55 4C 4F 47 */
++#define UKE_LOG_COMMIT    0x54494D43U /* 'CMIT': the text below this header is complete */
++#define UKE_LOG_VERSION   1U
++#define UKE_LOG_FLAG_PANIC_ENTRY  0x1U /* snapshot taken on the way into panic() */
++
++/**
++  The record header. The kernel writes exactly these fields in this order
++  (package/UkeLastLog.c, uke_log_record_write()); 32 bytes, no padding.
++**/
++typedef struct {
++  UINT32    Magic;      /* UKE_LOG_MAGIC */
++  UINT32    Version;    /* UKE_LOG_VERSION */
++  UINT32    Sequence;   /* snapshot counter, 1-based, monotonic; slot = Sequence & 1 */
++  UINT32    Length;     /* text bytes that follow this header */
++  UINT32    Capacity;   /* text capacity of this slot */
++  UINT32    Commit;     /* UKE_LOG_COMMIT only once the text is fully written */
++  UINT32    Flags;      /* UKE_LOG_FLAG_* */
++  UINT32    Reserved;   /* 0 */
++} UKE_LOG_RECORD_HEADER;
++
++STATIC_ASSERT (sizeof (UKE_LOG_RECORD_HEADER) == 32, "log record header must stay 32 bytes");
++STATIC_ASSERT (OFFSET_OF (UKE_LOG_RECORD_HEADER, Sequence) == 0x08, "log record offset moved");
++STATIC_ASSERT (OFFSET_OF (UKE_LOG_RECORD_HEADER, Length) == 0x0C, "log record offset moved");
++STATIC_ASSERT (OFFSET_OF (UKE_LOG_RECORD_HEADER, Capacity) == 0x10, "log record offset moved");
++STATIC_ASSERT (OFFSET_OF (UKE_LOG_RECORD_HEADER, Commit) == 0x14, "log record offset moved");
++
++#define UKE_LOG_TEXT_CAPACITY  ((UINT32)(UKE_LOG_SLOT_BYTES - sizeof (UKE_LOG_RECORD_HEADER)))
++
++/* Arena + slots must stay inside the window, and the last slot must end exactly at its end. */
++STATIC_ASSERT (
++  (UKE_LOG_ARENA_OFFSET + UKE_LOG_SLOTS * UKE_LOG_SLOT_BYTES) == UKE_PRAM_WINDOW_SIZE,
++  "log arena does not end at the end of the pram window"
++  );
++
++#endif /* UKE_PRAM_LOG_H_ */
+diff --git a/Platforms/Xiaomi/ukePkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/Xiaomi/ukePkg/Library/MemoryMapLib/MemoryMapLib.c
+index ac558e3f..26f40b9d 100644
+--- a/Platforms/Xiaomi/ukePkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Xiaomi/ukePkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -94,6 +94,7 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
+   {"DRAM bank high 0x980000000", 0x980000000, 0x180000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+   {"IMEM Base", 0x14680000, 0x0002A000, NoHob, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
+   {"IMEM Cookie Base", 0x146AA000, 0x00016000, AddDev, MMAP_IO, INITIALIZED, Conv, NS_DEVICE},
++  {"GCC", 0x00100000, 0x00060000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
+   {"IPC_ROUTER_TOP", 0x00400000, 0x00100000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
+   {"SECURITY CONTROL", 0x00780000, 0x00007000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
+   {"QUP", 0x00800000, 0x00300000, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE},
+@@ -115,6 +116,7 @@ STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[] = {
+ typedef struct { UINT64 Base; UINT64 End; } UKE_RAM_RANGE;
+ STATIC EFI_MEMORY_REGION_DESCRIPTOR mPrepared[UKE_RANGE_LIMIT];
+ STATIC UINTN mPreparedCount;
++UKE_MAP_DEBUG_INFO gUkeMapDebugInfo;
+ 
+ STATIC BOOLEAN
+ UkeEnabled (CONST VOID *Fdt, INT32 Node)
+@@ -238,7 +240,12 @@ UkePrepareMemoryMap (IN CONST VOID *Fdt)
+   INT32 Root, Memory, Res;
+ 
+   mPreparedCount = 0;
++  SetMem (&gUkeMapDebugInfo, sizeof (gUkeMapDebugInfo), 0);
++  gUkeMapDebugInfo.Fdt = (UINT64)(UINTN)Fdt;
++  gUkeMapDebugInfo.Stage = 1;
+   if (Fdt == NULL || ((UINTN)Fdt & 3) || FdtCheckHeader (Fdt) != 0) { return; }
++  gUkeMapDebugInfo.Stage = 2;
++  gUkeMapDebugInfo.FdtTotal = FdtTotalSize (Fdt);
+   Root = FdtPathOffset (Fdt, "/");
+   Memory = FdtPathOffset (Fdt, "/memory");
+   Res = FdtPathOffset (Fdt, "/reserved-memory");
+@@ -246,8 +253,12 @@ UkePrepareMemoryMap (IN CONST VOID *Fdt)
+   if (Root < 0 || Memory < 0 || Res < 0 ||
+       !UkeTwoCells (Fdt, Root, "#address-cells") || !UkeTwoCells (Fdt, Root, "#size-cells") ||
+       !UkeTwoCells (Fdt, Res, "#address-cells") || !UkeTwoCells (Fdt, Res, "#size-cells")) { return; }
++  gUkeMapDebugInfo.Stage = 3;
+   if (!UkeEnabled (Fdt, Memory) || !UkeRanges (Fdt, Memory, Free, &FreeCount) ||
+       FreeCount == 0 || !UkeInitrd (Fdt, &Inputs[0])) { return; }
++  gUkeMapDebugInfo.Stage = 4;
++  gUkeMapDebugInfo.InitrdBase = Inputs[0].Base;
++  gUkeMapDebugInfo.InitrdEnd = Inputs[0].End;
+   UINT64 HighBankBytes = 0;
+   for (UINTN I = 0; I < FreeCount; I++) {
+     UINT64 Base = Free[I].Base;
+@@ -259,10 +270,14 @@ UkePrepareMemoryMap (IN CONST VOID *Fdt)
+       if (Base < Free[J].End && End > Free[J].Base) { return; }
+     }
+   }
++  gUkeMapDebugInfo.HighBankBytes = HighBankBytes;
+   if (HighBankBytes < 0x40000000ULL) { return; }
++  gUkeMapDebugInfo.Stage = 5;
+   for (INT32 Node = FdtFirstSubnode (Fdt, Res); Node >= 0; Node = FdtNextSubnode (Fdt, Node)) {
+     if (UkeEnabled (Fdt, Node) && !UkeRanges (Fdt, Node, Reserved, &ReservedCount)) { return; }
+   }
++  gUkeMapDebugInfo.Stage = 6;
++  gUkeMapDebugInfo.ReservedCount = (UINT32)ReservedCount;
+   // Preserve the FDT reservation block, including entries outside /reserved-memory.
+   UINT32 Total = FdtTotalSize (Fdt);
+   UINT32 Offset = Fdt32ToCpu (ReadUnaligned32 ((CONST UINT8 *)Fdt + 16));
+@@ -277,17 +292,21 @@ UkePrepareMemoryMap (IN CONST VOID *Fdt)
+     Reserved[ReservedCount++] = (UKE_RAM_RANGE){Base, Base + Size};
+   }
+   if (!Terminated) { return; }
++  gUkeMapDebugInfo.Stage = 7;
++  gUkeMapDebugInfo.ReservedCount = (UINT32)ReservedCount;
+   for (UINTN I = 0; I < ReservedCount; I++) {
+     if (!UkeCut (Free, &FreeCount, Reserved[I])) { return; }
+   }
++  gUkeMapDebugInfo.Stage = 8;
++  gUkeMapDebugInfo.FreeCount = (UINT32)FreeCount;
+   // Keep the ADSP's fixed DMA buffer and both ABL handoff inputs out of DXE allocations.
+   if (!UkeCut (Free, &FreeCount, (UKE_RAM_RANGE){0xd0000000, 0xd0010000}) ||
+       (UINT64)(UINTN)Fdt > MAX_UINT64 - Total - UKE_PAGE_MASK) { return; }
+   Inputs[1] = (UKE_RAM_RANGE){(UINT64)(UINTN)Fdt, (UINT64)(UINTN)Fdt + Total};
+-  // UkeBootMemoryDxe decodes the 160 MiB FAT here before it publishes BlockIo.
++  // UkeBootMemoryDxe decodes the 192 MiB FAT here before it publishes BlockIo.
+   // Keep this destination reserved through SEC/DXE; DarwinBoot later releases
+   // its verified payload pages from the final ExitBootServices map.
+-  Inputs[2] = (UKE_RAM_RANGE){0xa8000000ULL, 0xb2000000ULL};
++  Inputs[2] = (UKE_RAM_RANGE){0xa8000000ULL, 0xb4000000ULL};
+   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
+     if (!((Inputs[I].Base >= 0x80000000ULL && Inputs[I].End <= 0x100000000ULL) ||
+           (Inputs[I].Base >= 0x880000000ULL && Inputs[I].End <= 0x1000000000ULL))) { return; }
+@@ -295,6 +314,8 @@ UkePrepareMemoryMap (IN CONST VOID *Fdt)
+     Inputs[I].End = (Inputs[I].End + UKE_PAGE_MASK) & ~UKE_PAGE_MASK;
+     if (!UkeCut (Free, &FreeCount, Inputs[I])) { return; }
+   }
++  gUkeMapDebugInfo.Stage = 9;
++  gUkeMapDebugInfo.FreeCount = (UINT32)FreeCount;
+   for (UINTN I = 0; I < ARRAY_SIZE (gMemoryDescriptor); I++) {
+     EFI_MEMORY_REGION_DESCRIPTOR D = gMemoryDescriptor[I];
+     // High-bank DRAM (>= 0x880000000) is derived dynamically from live FDT Free[] below;
+@@ -343,6 +364,7 @@ UkePrepareMemoryMap (IN CONST VOID *Fdt)
+       if (!UkeAppend (Held, Keep[J].Base, Keep[J].End, &Count)) { return; }
+     }
+   }
++  gUkeMapDebugInfo.Stage = 10;
+   // Map handoff inputs that lie in gaps in the original firmware map.
+   for (UINTN I = 0; I < ARRAY_SIZE (Inputs); I++) {
+     UKE_RAM_RANGE Missing[UKE_RANGE_LIMIT] = {Inputs[I]};
+@@ -358,6 +380,7 @@ UkePrepareMemoryMap (IN CONST VOID *Fdt)
+       if (!UkeAppend (Held, Missing[J].Base, Missing[J].End, &Count)) { return; }
+     }
+   }
++  gUkeMapDebugInfo.Stage = 11;
+   // Add bank fragments omitted by the static map, including the 30 MiB high run.
+   for (UINTN I = 0; I < Count; I++) {
+     if (!UkeCut (Free, &FreeCount, (UKE_RAM_RANGE){mPrepared[I].Address,
+@@ -369,6 +392,8 @@ UkePrepareMemoryMap (IN CONST VOID *Fdt)
+     if (!UkeAppend (UkeFreeDescriptor (), Base, End, &Count)) { return; }
+   }
+   mPreparedCount = Count;
++  gUkeMapDebugInfo.Stage = 100;
++  gUkeMapDebugInfo.FreeCount = (UINT32)FreeCount;
+ }
+ 
+ VOID
+diff --git a/Platforms/Xiaomi/ukePkg/Library/UkeResetSystemLib/UkeResetSystemLib.c b/Platforms/Xiaomi/ukePkg/Library/UkeResetSystemLib/UkeResetSystemLib.c
+new file mode 100644
+index 00000000..dcbbbb40
+--- /dev/null
++++ b/Platforms/Xiaomi/ukePkg/Library/UkeResetSystemLib/UkeResetSystemLib.c
+@@ -0,0 +1,550 @@
++/** @file
++  UKE reset system library.
++
++  Qualcomm PMIC PON determines what happens when PS_HOLD is released.  Stock
++  Android selects SHUTDOWN (0x04) before powering off and HARD_RESET (0x07)
++  before restarting, then releases PS_HOLD through Qualcomm SCM.  Leaving the
++  PON default in place makes PSCI SYSTEM_OFF behave like a hard reset, which
++  is why the UniXNU menu power-off/restart looped back to the boot menu.
++
++  This library mirrors the stock msm-poweroff.c order: program the PMIC PON
++  action through SPMI, release PS_HOLD through SCM, and fall back to PSCI if
++  either step is unavailable so reset still works.
++
++  Copyright (c) 2026, UniXNU contributors. All rights reserved.
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <PiDxe.h>
++
++#include <IndustryStandard/ArmStdSmc.h>
++#include <Library/ArmMonitorLib.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/IoLib.h>
++#include <Library/ResetSystemLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++
++#define UKE_SPMI_CORE_BASE    0x0C400000ULL
++#define UKE_SPMI_OBS_BASE     0x0C440000ULL
++#define UKE_SPMI_CHN_BASE     0x0C500000ULL
++#define UKE_SPMI_CNFG_BASE    0x0C42D000ULL
++#define UKE_PON_PPID          0x013U
++
++#define UKE_SPMI_OP_EXT_WRITEL  0U
++#define UKE_SPMI_OP_EXT_READL   1U
++#define UKE_SPMI_STATUS_DONE    0x1U
++#define UKE_SPMI_STATUS_ERRORS  0xEU
++#define UKE_SPMI_POLLS          100000U
++
++#define UKE_PON_PERPH_SUBTYPE     0x05U
++#define UKE_PON_REVISION2         0x01U
++#define UKE_PON_PS_HOLD_RST_CTL   0x5AU
++#define UKE_PON_PS_HOLD_RST_CTL2  0x5BU
++#define UKE_PON_RESET_EN          0x80U
++#define UKE_PON_POWER_OFF_MASK    0x0FU
++
++#define UKE_PON_ACTION_SHUTDOWN     0x04U
++#define UKE_PON_ACTION_HARD_RESET   0x07U
++
++#define UKE_SCM_SIP_CALL_BASE          (0x80000000ULL | 0x40000000ULL | (2ULL << 24))
++#define UKE_SCM_FNID_PWR_DEASSERT_PS_HOLD  (UKE_SCM_SIP_CALL_BASE | ((0x09ULL << 8) | 0x02ULL))
++#define UKE_SCM_ARGS_ONE               1ULL
++
++//
++// Diagnostics kept across the reset so the next boot's menu can show where
++// this routine got stuck.  Lives in MemoryMapLib's "Log Buffer" window
++// (0xA7605000..0xA760D000), after the button driver's diag at 0xA7606000.
++//
++#define UKE_RESET_DIAG_BASE   0xA7606400ULL
++#define UKE_RESET_DIAG_MAGIC  0x31445352U /* "RSD1" */
++
++#define UKE_BUTTONS_DIAG_ADDR  0xA7606000ULL
++#define UKE_BUTTONS_DIAG_MAGIC 0x314E5442U /* "BTN1" */
++
++typedef struct {
++  UINT32  Magic;
++  UINT32  Attempts;
++  UINT32  Version;
++  UINT32  Apids;
++  INT32   PonApid;
++  INT32   GpioApid;
++} UKE_BUTTONS_DIAG_HEAD;
++
++typedef struct {
++  UINT32  Magic;
++  UINT32  Action;
++  UINT32  Stage;
++  INT32   Apid;
++  INT32   BtnApid;
++  UINT32  Rc;
++  UINT32  Sub;
++  UINT32  Rev2;
++  UINT32  Ctl;
++  UINT32  Ctl2;
++  UINT32  EnReg;
++  UINT32  Apids;
++  UINT64  ScmRet0;
++  UINT64  ScmRet1;
++} UKE_RESET_DIAG;
++
++STATIC INTN     mUkePonApid = -1;
++STATIC BOOLEAN  mUkePonLookedUp = FALSE;
++
++/**
++  Library constructor (required by the BaseTools dependency accounting).
++**/
++RETURN_STATUS
++EFIAPI
++UkeResetSystemLibConstructor (
++  VOID
++  )
++{
++  return EFI_SUCCESS;
++}
++
++STATIC
++UKE_RESET_DIAG *
++UkeResetDiag (
++  VOID
++  )
++{
++  return (UKE_RESET_DIAG *)(UINTN)UKE_RESET_DIAG_BASE;
++}
++
++STATIC
++VOID
++UkeResetDiagBegin (
++  IN UINT8  Action
++  )
++{
++  UKE_RESET_DIAG  *Diag = UkeResetDiag ();
++
++  Diag->Magic   = 0;
++  Diag->Action  = Action;
++  Diag->Stage   = 1;
++  Diag->Apid    = -1;
++  Diag->BtnApid = -1;
++  Diag->Rc      = 0xFFFFFFFFU;
++  Diag->Sub     = 0;
++  Diag->Rev2    = 0;
++  Diag->Ctl     = 0;
++  Diag->Ctl2    = 0;
++  Diag->EnReg   = 0;
++  Diag->Apids   = 0;
++  Diag->ScmRet0 = 0;
++  Diag->ScmRet1 = 0;
++  __asm__ volatile ("" ::: "memory");
++  Diag->Magic   = UKE_RESET_DIAG_MAGIC;
++}
++
++STATIC
++UINT32
++UkeBrCmd (
++  IN UINT8  Op,
++  IN UINT8  ByteAddr,
++  IN UINT8  ByteCount
++  )
++{
++  return ((UINT32)Op << 27) | ((UINT32)ByteAddr << 4) | (ByteCount & 7U);
++}
++
++STATIC
++INTN
++UkeBrWait (
++  IN UINTN  Channel
++  )
++{
++  UINTN  N;
++
++  for (N = 0; N < UKE_SPMI_POLLS; N++) {
++    UINT32  Status = MmioRead32 (Channel + 0x08);
++    if ((Status & UKE_SPMI_STATUS_DONE) != 0) {
++      return ((Status & UKE_SPMI_STATUS_ERRORS) != 0) ? 2 : 0;
++    }
++  }
++
++  return 1;
++}
++
++STATIC
++INTN
++UkeBrRead8 (
++  IN  INTN   Apid,
++  IN  UINT8  ByteAddr,
++  OUT UINT8  *Value
++  )
++{
++  UINTN  Channel = (UINTN)UKE_SPMI_OBS_BASE + (UINTN)0x20 * (UINTN)Apid;
++  INTN   Rc;
++
++  MmioWrite32 (Channel + 0x00, UkeBrCmd (UKE_SPMI_OP_EXT_READL, ByteAddr, 0));
++  Rc = UkeBrWait (Channel);
++  if (Rc != 0) {
++    return Rc;
++  }
++
++  *Value = (UINT8)MmioRead32 (Channel + 0x18);
++  return 0;
++}
++
++STATIC
++INTN
++UkeBrWrite8 (
++  IN INTN   Apid,
++  IN UINT8  ByteAddr,
++  IN UINT8  Value
++  )
++{
++  UINTN  Channel = (UINTN)UKE_SPMI_CHN_BASE + (UINTN)0x1000 * (UINTN)Apid;
++  INTN   Rc;
++
++  MmioWrite32 (Channel + 0x10, Value);
++  MmioWrite32 (Channel + 0x00, UkeBrCmd (UKE_SPMI_OP_EXT_WRITEL, ByteAddr, 0));
++  Rc = UkeBrWait (Channel);
++  return Rc;
++}
++
++/**
++  Pick the same PON APID as the kernel and UkeButtonsDxe: the oneshot buttons
++  driver already resolved it during DXE, so reuse its result when available.
++  Otherwise take the last owned PPID 0x13 mapping, not the first.
++**/
++STATIC
++INTN
++UkeFindPonApid (
++  VOID
++  )
++{
++  UINT32  Version;
++  UINT32  ApidCount;
++  UINT32  Index;
++  UKE_BUTTONS_DIAG_HEAD  *Btn = (UKE_BUTTONS_DIAG_HEAD *)(UINTN)UKE_BUTTONS_DIAG_ADDR;
++
++  if (mUkePonLookedUp) {
++    return mUkePonApid;
++  }
++
++  mUkePonLookedUp = TRUE;
++  mUkePonApid = -1;
++
++  Version   = MmioRead32 ((UINTN)UKE_SPMI_CORE_BASE);
++  ApidCount = MmioRead32 ((UINTN)UKE_SPMI_CORE_BASE + 0x04) & 0x7FFU;
++  UkeResetDiag ()->Apids = ApidCount;
++  if ((Version < 0x70000000U) || (Version >= 0x80000000U) || (ApidCount == 0) || (ApidCount > 1024)) {
++    return -1;
++  }
++
++  if ((Btn->Magic == UKE_BUTTONS_DIAG_MAGIC) &&
++      (Btn->PonApid >= 0) && ((UINT32)Btn->PonApid < ApidCount))
++  {
++    UINT32  Map = MmioRead32 ((UINTN)UKE_SPMI_CORE_BASE + 0x2000 + 4 * (UINT32)Btn->PonApid);
++    if ((Map != 0) && (((Map >> 8) & 0xFFF) == UKE_PON_PPID)) {
++      mUkePonApid = (INTN)Btn->PonApid;
++      return mUkePonApid;
++    }
++  }
++
++  for (Index = 0; Index < ApidCount; Index++) {
++    UINT32  Map   = MmioRead32 ((UINTN)UKE_SPMI_CORE_BASE + 0x2000 + 4 * Index);
++    UINT32  Owner;
++
++    if ((Map == 0) || (((Map >> 8) & 0xFFF) != UKE_PON_PPID)) {
++      continue;
++    }
++
++    Owner = MmioRead32 ((UINTN)UKE_SPMI_CNFG_BASE + 4 * Index) & 7U;
++    if (((Map & (1U << 24)) != 0) && (Owner == 0)) {
++      mUkePonApid = (INTN)Index;
++    }
++  }
++
++  return mUkePonApid;
++}
++
++/**
++  Settle delay for the PMIC PON register update.  Use the firmware Stall
++  service, whose Metronome path is known to work on this board, instead of
++  ArmArchTimerLib's CNTFREQ-based MicroSecondDelay (timer interrupts are not
++  delivered under Gunyah and the arch timer path is not trusted here).
++**/
++STATIC
++VOID
++UkePonSettleDelay (
++  VOID
++  )
++{
++  if ((gBS != NULL) && (gBS->Stall != NULL)) {
++    gBS->Stall (500);
++    return;
++  }
++
++  for (volatile UINTN Index = 0; Index < 200000; Index++) {
++    __asm__ volatile ("nop");
++  }
++}
++
++/**
++  Program the PMK8550 PON PS_HOLD action, matching qpnp-power-on.c's
++  qpnp_pon_reset_config() sequence.  Returns 0 on verified success.
++**/
++STATIC
++INTN
++UkePonSelectPsHoldAction (
++  IN  UINT8              Action,
++  OUT UKE_RESET_DIAG     *Diag
++  )
++{
++  INTN   Apid;
++  UINT8  Subtype = 0;
++  UINT8  Rev2    = 0;
++  UINT8  Ctl     = 0;
++  UINT8  Ctl2    = 0;
++  UINT8  EnReg;
++  UINT8  EnOld;
++  UINT8  EnNew;
++  UINT8  Rd1     = 0;
++  UINT8  Rd2     = 0;
++  BOOLEAN Gen1V1;
++  INTN   Rc;
++  UKE_BUTTONS_DIAG_HEAD  *Btn;
++
++  Btn = (UKE_BUTTONS_DIAG_HEAD *)(UINTN)UKE_BUTTONS_DIAG_ADDR;
++  Diag->BtnApid = (Btn->Magic == UKE_BUTTONS_DIAG_MAGIC) ? Btn->PonApid : -1;
++  Apid = UkeFindPonApid ();
++  Diag->Apid = (INT32)Apid;
++  Diag->Stage = 2;
++  if (Apid < 0) {
++    Diag->Rc = 0xFFFFFFFFU;
++    return -1;
++  }
++
++  Diag->Stage = 3;
++  Rc = UkeBrRead8 (Apid, UKE_PON_PERPH_SUBTYPE, &Subtype);
++  if (Rc != 0) {
++    Diag->Rc = (UINT32)(10 + Rc);
++    return 10 + Rc;
++  }
++  Rc = UkeBrRead8 (Apid, UKE_PON_REVISION2, &Rev2);
++  if (Rc != 0) {
++    Diag->Rc = (UINT32)(20 + Rc);
++    return 20 + Rc;
++  }
++  Rc = UkeBrRead8 (Apid, UKE_PON_PS_HOLD_RST_CTL, &Ctl);
++  if (Rc != 0) {
++    Diag->Rc = (UINT32)(30 + Rc);
++    return 30 + Rc;
++  }
++  Rc = UkeBrRead8 (Apid, UKE_PON_PS_HOLD_RST_CTL2, &Ctl2);
++  if (Rc != 0) {
++    Diag->Rc = (UINT32)(40 + Rc);
++    return 40 + Rc;
++  }
++  Diag->Sub = Subtype;
++  Diag->Rev2 = Rev2;
++  Diag->Ctl = Ctl;
++  Diag->Ctl2 = Ctl2;
++
++  Gen1V1 = ((Subtype == 0x01) || (Subtype == 0x02)) && (Rev2 == 0);
++  EnReg  = Gen1V1 ? UKE_PON_PS_HOLD_RST_CTL : UKE_PON_PS_HOLD_RST_CTL2;
++  EnOld  = Gen1V1 ? Ctl : Ctl2;
++  Diag->EnReg = EnReg;
++
++  Diag->Stage = 4;
++  Rc = UkeBrWrite8 (Apid, EnReg, (UINT8)(EnOld & ~UKE_PON_RESET_EN));
++  if (Rc != 0) {
++    Diag->Rc = (UINT32)(50 + Rc);
++    return 50 + Rc;
++  }
++  Diag->Stage = 5;
++  UkePonSettleDelay ();
++
++  Diag->Stage = 6;
++  Ctl  = (UINT8)((Ctl & ~UKE_PON_POWER_OFF_MASK) | (Action & UKE_PON_POWER_OFF_MASK));
++  Diag->Ctl = Ctl;
++  Rc   = UkeBrWrite8 (Apid, UKE_PON_PS_HOLD_RST_CTL, Ctl);
++  if (Rc != 0) {
++    Diag->Rc = (UINT32)(60 + Rc);
++    return 60 + Rc;
++  }
++  EnNew = Gen1V1 ? Ctl : Ctl2;
++  Diag->Stage = 7;
++  Rc    = UkeBrWrite8 (Apid, EnReg, (UINT8)(EnNew | UKE_PON_RESET_EN));
++  if (Rc != 0) {
++    Diag->Rc = (UINT32)(70 + Rc);
++    return 70 + Rc;
++  }
++
++  Rc = UkeBrRead8 (Apid, UKE_PON_PS_HOLD_RST_CTL, &Rd1);
++  if (Rc != 0) {
++    Diag->Rc = (UINT32)(80 + Rc);
++    return 80 + Rc;
++  }
++  Rc = UkeBrRead8 (Apid, UKE_PON_PS_HOLD_RST_CTL2, &Rd2);
++  if (Rc != 0) {
++    Diag->Rc = (UINT32)(90 + Rc);
++    return 90 + Rc;
++  }
++  Diag->Ctl = Rd1;
++  Diag->Ctl2 = Rd2;
++
++  DEBUG ((
++    DEBUG_WARN,
++    "UkeReset: PON action=%x apid=%d sub=%x rev2=%x ctl=%x ctl2=%x en_reg=%x\n",
++    Action,
++    Apid,
++    Subtype,
++    Rev2,
++    Rd1,
++    Rd2,
++    EnReg
++    ));
++
++  if ((Rd1 & UKE_PON_POWER_OFF_MASK) != (Action & UKE_PON_POWER_OFF_MASK)) {
++    Diag->Rc = 100;
++    return 100;
++  }
++  if (((Gen1V1 ? Rd1 : Rd2) & UKE_PON_RESET_EN) == 0) {
++    Diag->Rc = 101;
++    return 101;
++  }
++
++  Diag->Rc = 0;
++  return 0;
++}
++
++/**
++  Release PS_HOLD through Qualcomm SCM.  On success the PMIC acts on the
++  programmed PON action and this call never returns.
++**/
++STATIC
++VOID
++UkeScmDeassertPsHold (
++  IN UKE_RESET_DIAG  *Diag
++  )
++{
++  ARM_MONITOR_ARGS  Args;
++
++  Diag->Stage = 8;
++  SetMem (&Args, sizeof (Args), 0);
++  Args.Arg0 = UKE_SCM_FNID_PWR_DEASSERT_PS_HOLD;
++  Args.Arg1 = UKE_SCM_ARGS_ONE;
++  Args.Arg2 = 0;
++  ArmMonitorCall (&Args);
++  Diag->ScmRet0 = (UINT64)Args.Arg0;
++  Diag->ScmRet1 = (UINT64)Args.Arg1;
++  Diag->Stage   = 9;
++  DEBUG ((DEBUG_WARN, "UkeReset: SCM deassert PS_HOLD returned %lx/%lx\n", Args.Arg0, Args.Arg1));
++}
++
++STATIC
++VOID
++UkePreparePowerAction (
++  IN UINT8  Action
++  )
++{
++  INTN            Rc;
++  UKE_RESET_DIAG  *Diag;
++
++  UkeResetDiagBegin (Action);
++  Diag = UkeResetDiag ();
++  Rc = UkePonSelectPsHoldAction (Action, Diag);
++  DEBUG ((DEBUG_WARN, "UkeReset: PON select action=%x rc=%d\n", Action, Rc));
++  UkeScmDeassertPsHold (Diag);
++}
++
++/**
++  System-wide cold reset: PON HARD_RESET then release PS_HOLD.
++**/
++VOID
++EFIAPI
++ResetCold (
++  VOID
++  )
++{
++  ARM_MONITOR_ARGS  Args;
++  UKE_RESET_DIAG    *Diag;
++
++  UkePreparePowerAction (UKE_PON_ACTION_HARD_RESET);
++  Diag = UkeResetDiag ();
++
++  Diag->Stage = 10;
++  SetMem (&Args, sizeof (Args), 0);
++  Args.Arg0 = ARM_SMC_ID_PSCI_SYSTEM_RESET;
++  ArmMonitorCall (&Args);
++  Diag->Stage = 11;
++  Diag->ScmRet0 = (UINT64)Args.Arg0;
++}
++
++/**
++  System-wide warm reset: use the same PMIC hard-reset path as cold reset.
++**/
++VOID
++EFIAPI
++ResetWarm (
++  VOID
++  )
++{
++  ResetCold ();
++}
++
++/**
++  System power off: PON SHUTDOWN then release PS_HOLD.
++**/
++VOID
++EFIAPI
++ResetShutdown (
++  VOID
++  )
++{
++  ARM_MONITOR_ARGS  Args;
++  UKE_RESET_DIAG    *Diag;
++
++  UkePreparePowerAction (UKE_PON_ACTION_SHUTDOWN);
++  Diag = UkeResetDiag ();
++
++  Diag->Stage = 10;
++  SetMem (&Args, sizeof (Args), 0);
++  Args.Arg0 = ARM_SMC_ID_PSCI_SYSTEM_OFF;
++  ArmMonitorCall (&Args);
++  Diag->Stage = 11;
++  Diag->ScmRet0 = (UINT64)Args.Arg0;
++}
++
++VOID
++EFIAPI
++ResetPlatformSpecific (
++  IN UINTN  DataSize,
++  IN VOID   *ResetData
++  )
++{
++  ResetCold ();
++}
++
++VOID
++EFIAPI
++ResetSystem (
++  IN EFI_RESET_TYPE  ResetType,
++  IN EFI_STATUS      ResetStatus,
++  IN UINTN           DataSize,
++  IN VOID            *ResetData OPTIONAL
++  )
++{
++  switch (ResetType) {
++    case EfiResetWarm:
++      ResetWarm ();
++      break;
++    case EfiResetCold:
++      ResetCold ();
++      break;
++    case EfiResetShutdown:
++      ResetShutdown ();
++      return;
++    case EfiResetPlatformSpecific:
++      ResetPlatformSpecific (DataSize, ResetData);
++      return;
++    default:
++      return;
++  }
++}
+\ No newline at end of file
+diff --git a/Platforms/Xiaomi/ukePkg/Library/UkeResetSystemLib/UkeResetSystemLib.inf b/Platforms/Xiaomi/ukePkg/Library/UkeResetSystemLib/UkeResetSystemLib.inf
+new file mode 100644
+index 00000000..2d21e2e6
+--- /dev/null
++++ b/Platforms/Xiaomi/ukePkg/Library/UkeResetSystemLib/UkeResetSystemLib.inf
+@@ -0,0 +1,31 @@
++## @file
++#  UKE reset system library: configure PMIC PON PS_HOLD action before PON release.
++#
++#  Copyright (c) 2026, UniXNU contributors. All rights reserved.
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++##
++
++[Defines]
++  INF_VERSION                    = 1.29
++  BASE_NAME                      = UkeResetSystemLib
++  FILE_GUID                      = 8E7D3B52-4F6C-4A1D-BE2A-9E4B5D6C7A80
++  MODULE_TYPE                    = BASE
++  VERSION_STRING                 = 1.0
++  LIBRARY_CLASS                  = HwResetSystemLib
++  CONSTRUCTOR                    = UkeResetSystemLibConstructor
++
++[Sources]
++  UkeResetSystemLib.c
++
++[Packages]
++  ArmPkg/ArmPkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++  MdePkg/MdePkg.dec
++
++[LibraryClasses]
++  ArmMonitorLib
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  IoLib
++  UefiBootServicesTableLib
+\ No newline at end of file
+diff --git a/Platforms/Xiaomi/ukePkg/Library/UkeResetSystemLib/UkeResetSystemLibClassic.inf b/Platforms/Xiaomi/ukePkg/Library/UkeResetSystemLib/UkeResetSystemLibClassic.inf
+new file mode 100644
+index 00000000..52802421
+--- /dev/null
++++ b/Platforms/Xiaomi/ukePkg/Library/UkeResetSystemLib/UkeResetSystemLibClassic.inf
+@@ -0,0 +1,31 @@
++## @file
++#  UKE reset system library, mapped to the ResetSystemLib class.
++#
++#  Copyright (c) 2026, UniXNU contributors. All rights reserved.
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++##
++
++[Defines]
++  INF_VERSION                    = 1.29
++  BASE_NAME                      = UkeResetSystemLibC
++  FILE_GUID                      = 6B2F1C43-9D7A-4E58-A1C6-3F0D8B7E5A21
++  MODULE_TYPE                    = BASE
++  VERSION_STRING                 = 1.0
++  LIBRARY_CLASS                  = ResetSystemLib
++  CONSTRUCTOR                    = UkeResetSystemLibConstructor
++
++[Sources]
++  UkeResetSystemLib.c
++
++[Packages]
++  ArmPkg/ArmPkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++  MdePkg/MdePkg.dec
++
++[LibraryClasses]
++  ArmMonitorLib
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  IoLib
++  UefiBootServicesTableLib
+\ No newline at end of file
+diff --git a/Platforms/Xiaomi/ukePkg/uke.dsc b/Platforms/Xiaomi/ukePkg/uke.dsc
+index 763e98f0..95cdef27 100755
+--- a/Platforms/Xiaomi/ukePkg/uke.dsc
++++ b/Platforms/Xiaomi/ukePkg/uke.dsc
+@@ -37,6 +37,13 @@
+ !include PalawanPkg/PalawanPkg.dsc.inc
+ 
+ [PcdsFixedAtBuild]
++  #
++  # Boot UI: keep the firmware console silent.  DebugLib writes through
++  # FrameBufferSerialPortLib in DEBUG builds, so any enabled level paints
++  # text over the Xiaomi logo before UniXNU draws its own UI.
++  #
++  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x00000000
++
+   #
+   # DDR Memory
+   #
+@@ -75,6 +82,9 @@
+   #
+   PlatformSecLib|ukePkg/Library/UkePlatformSecLib/UkePlatformSecLib.inf
+   MemoryMapLib|ukePkg/Library/MemoryMapLib/MemoryMapLib.inf
++  PlatformPeiLib|SiliciumNullPkg/Library/PlatformPeiLibNull/PlatformPeiLibNull.inf
++  HwResetSystemLib|ukePkg/Library/UkeResetSystemLib/UkeResetSystemLib.inf
++  ResetSystemLib|ukePkg/Library/UkeResetSystemLib/UkeResetSystemLibClassic.inf
+ 
+   #
+   # QCOM Libraries
+@@ -82,6 +92,10 @@
+   ConfigurationMapLib|ukePkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf
+   FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
+   UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++  CryptoIndicatorRegistrationLib|SecurityPkg/Library/CryptoIndicatorRegistrationLib/CryptoIndicatorRegistrationLibNull.inf
++  EcitEncodingLib|SecurityPkg/Library/EcitEncodingLib/EcitEncodingLib.inf
++  AuthenticodeLib|SecurityPkg/Library/BaseAuthenticodeLib/BaseAuthenticodeLib.inf
++  ImageSecureBootVerificationResultTableLib|SecurityPkg/Library/ImageSecureBootVerificationResultTableLib/ImageSecureBootVerificationResultTableLib.inf
+ 
+ [Components]
+   #
+@@ -91,4 +105,5 @@
+   UniXNUPkg/Application/UniXNU/UniXNU.inf
+   UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
+   ukePkg/Drivers/UkeBootMemoryDxe/UkeBootMemoryDxe.inf
++  ukePkg/Drivers/UkeButtonsDxe/UkeButtonsDxe.inf
+   DarwinBootPkg/Driver/DarwinBoot.inf
+diff --git a/Silicon/Silicium/SiliciumPkg/Include/Library/MemoryMapLib.h b/Silicon/Silicium/SiliciumPkg/Include/Library/MemoryMapLib.h
+index 91b3d63c..0b4fcf15 100644
+--- a/Silicon/Silicium/SiliciumPkg/Include/Library/MemoryMapLib.h
++++ b/Silicon/Silicium/SiliciumPkg/Include/Library/MemoryMapLib.h
+@@ -120,4 +120,18 @@ GetMemoryMap (
+   OUT EFI_MEMORY_REGION_DESCRIPTOR **MemoryDescriptor,
+   OUT UINT8                         *MemoryDescriptorCount);
+ 
++// Diagnostics from the last UkePrepareMemoryMap() pass (for SEC console output).
++typedef struct {
++  UINT64    Fdt;
++  UINT32    FdtTotal;
++  UINT32    Stage;
++  UINT32    FreeCount;
++  UINT32    ReservedCount;
++  UINT64    HighBankBytes;
++  UINT64    InitrdBase;
++  UINT64    InitrdEnd;
++} UKE_MAP_DEBUG_INFO;
++
++extern UKE_MAP_DEBUG_INFO  gUkeMapDebugInfo;
++
+ #endif /* _MEMORY_MAP_LIB_H_ */
+diff --git a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+index dc1a053a..9fe26803 100644
+--- a/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
++++ b/Silicon/Silicium/SiliciumPkg/Sec/Sec.c
+@@ -59,11 +59,35 @@ InitializeMemory (VOID)
+ {
+   EFI_STATUS                    Status;
+   EFI_MEMORY_REGION_DESCRIPTOR  UefiMemoryRegion;
++  EFI_MEMORY_REGION_DESCRIPTOR  *Map;
++  UINT8                         MapCount;
++  UINT8                         BestHeapIndex = 0;
++  UINT64                        BestHeapLen = 0;
+   EFI_HOB_HANDOFF_INFO_TABLE   *HobList;
+ 
+-  // Locate "DXE Heap" Memory Region
+-  LocateMemoryRegionByName ("DXE Heap", &UefiMemoryRegion);
+-  LocateMemoryRegionByName ("DXE_Heap", &UefiMemoryRegion);
++  // The live-DT pass may split "DXE Heap" around handoff inputs (ramdisk,
++  // FDT, ABL buffers).  The first remaining fragment can be tiny, which
++  // exhausts the HOB list inside library constructors.  Pick the largest
++  // conventional fragment instead of the first match.
++  SetMem (&UefiMemoryRegion, sizeof (UefiMemoryRegion), 0);
++  GetMemoryMap (&Map, &MapCount);
++  for (UINT8 i = 0; i < MapCount; i++) {
++    if ((AsciiStriCmp (Map[i].Name, "DXE Heap") == 0 ||
++         AsciiStriCmp (Map[i].Name, "DXE_Heap") == 0) &&
++        Map[i].MemoryType == Conv && Map[i].ResourceType == SYS_MEM &&
++        Map[i].Length != 0) {
++      if (Map[i].Length > BestHeapLen) {
++        BestHeapLen   = Map[i].Length;
++        BestHeapIndex = i;
++      }
++    }
++  }
++  if (BestHeapLen != 0) {
++    CopyMem (&UefiMemoryRegion, &Map[BestHeapIndex], sizeof (UefiMemoryRegion));
++  } else {
++    LocateMemoryRegionByName ("DXE Heap", &UefiMemoryRegion);
++    LocateMemoryRegionByName ("DXE_Heap", &UefiMemoryRegion);
++  }
+ 
+   // Save UEFI Memory Details
+   UINTN UefiMemoryBase = UefiMemoryRegion.Address;

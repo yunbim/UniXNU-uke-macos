@@ -1,0 +1,88 @@
+diff --git a/scripts/build-adreno740-accelerator.py b/scripts/build-adreno740-accelerator.py
+index 23bc8c8..79df293 100644
+--- a/scripts/build-adreno740-accelerator.py
++++ b/scripts/build-adreno740-accelerator.py
+@@ -77,7 +77,7 @@ while i < len(args):
+         i += 1
+ cmd += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
+         '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion', '-Wno-overloaded-virtual',
+-        '-I', str(ROOT / '.cache/xnu-work/osfmk')]
++        '-I', str(ROOT / '.cache/xnu-work/osfmk'), '-I', str(ROOT / 'drivers/AdrenoMetal')]
+ subprocess.run(cmd, cwd=record['directory'], check=True)
+ 
+ raw = obj.read_bytes()
+diff --git a/scripts/build-arm-driver.py b/scripts/build-arm-driver.py
+index f0fd0f3..a72d195 100644
+--- a/scripts/build-arm-driver.py
++++ b/scripts/build-arm-driver.py
+@@ -115,7 +115,7 @@ if component in ('NativeLegacyDisplay','NativeHidInput'):
+     command += ['-I', str(out), '-Wno-missing-designated-field-initializers', '-Wno-unused-variable']
+ if component == 'NativeAdreno':
+     command += ['-I', str(ROOT / 'kits/ArmSmmu4K'), '-I', str(ROOT / 'kits/AdrenoPM4'),
+-                '-I', str(ROOT / 'kits/sheng'), '-I', str(ROOT / 'kits/Sm8550Platform'), '-I', str(ROOT / 'kits/AdrenoFirmware'),
++                *[arg for arg in ('-I', str(ROOT / 'kits/uke')) if True], '-I', str(ROOT / 'kits/Sm8550Platform'), '-I', str(ROOT / 'kits/AdrenoFirmware'),
+                 '-I', str(ROOT / 'build/sheng-gmu'), '-I', str(ROOT / 'build/adreno740/include')]
+ (out / 'compile-command.json').write_text(json.dumps(command, indent=2) + '\n')
+ result = subprocess.run(command, cwd=record['directory'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+diff --git a/scripts/build-fileset-release-reference.py b/scripts/build-fileset-release-reference.py
+index 04d7f61..e120eaa 100644
+--- a/scripts/build-fileset-release-reference.py
++++ b/scripts/build-fileset-release-reference.py
+@@ -157,7 +157,10 @@ def main():
+     # the authenticated pointer of an undefined weak symbol fails the link. The private copy stubs them: this
+     # comparison kernel never runs, the prelink step reads its layout.
+     build_log = (output / f'{mode}-build.log').read_text(errors='replace')
+-    stub_names = sorted(set(re.findall(r'^\s+"(_(?:native_[a-z0-9_]+|boot_log_rounds|boot_cache_input_capture))"', build_log, re.M)))
++    undefined = build_log.split('Undefined symbols', 1)[-1] if 'Undefined symbols' in build_log else ''
++    stub_names = sorted(set(re.findall(r'^\s+"(_[A-Za-z0-9_]+)"', undefined, re.M)))
++    if not stub_names:
++        stub_names = sorted(set(re.findall(r'^\s+"(_(?:native_[a-z0-9_]+|boot_log_rounds|boot_cache_input_capture))"', build_log, re.M)))
+     if stub_names:
+         (output / 'native-stubs.c').write_text(''.join(f'long {name[1:]};\n' for name in stub_names))   # the linker names carry the leading underscore
+         iphoneos = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+diff --git a/scripts/unixnu/bootimg.py b/scripts/unixnu/bootimg.py
+index 403aeef..6fdda05 100644
+--- a/scripts/unixnu/bootimg.py
++++ b/scripts/unixnu/bootimg.py
+@@ -124,6 +124,20 @@ def build(ctx, uefi, fd, dtb, ramdisk=None, output=None):
+             if key in image:
+                 command += [f'--{key}', str(image[key])]
+         run(command, capture=True)
++        # The upstream mkbootimg.py always advertises a 4096-byte v4 boot
++        # signature even when no GKI key is supplied; uke ABL (HyperOS 4)
++        # rejects such an image instead of booting an unsigned kernel.
++        # Clear signature_size and drop the unused empty signature page.
++        if image['header_version'] >= 4:
++            raw = bytearray(out.read_bytes())
++            struct.pack_into('<I', raw, 1580, 0)
++            page = image['pagesize']
++            hdr_size = struct.unpack_from('<I', raw, 20)[0]
++            ksize, rsize = struct.unpack_from('<II', raw, 8)
++            end = page * max(1, -(-hdr_size // page)) + page * (-(-ksize // page)) + page * (-(-rsize // page))
++            if len(raw) > end:
++                raw = raw[:end]
++            out.write_bytes(raw)
+         report = verify(out, combined, tree, ramdisk_path, image, compression)
+     report.update(image_sha256=sha256_file(out), image_bytes=out.stat().st_size, fd_sha256=sha256_file(fd),
+                   dtb_sha256=sha256_file(dtb), shim_bytes=len(shim), hardware_tested=False)
+diff --git a/scripts/xnu_symbols.py b/scripts/xnu_symbols.py
+index e977916..efe9f4a 100644
+--- a/scripts/xnu_symbols.py
++++ b/scripts/xnu_symbols.py
+@@ -30,11 +30,14 @@ def kernel_names(root, global_only=True):
+     if checkpoint.is_file():
+         return defined_names([checkpoint], global_only)
+     filelist = root / OBJ / 'link.filelist'
+-    if not filelist.is_file():
++    # LTO passes write ltolink.filelist / nonltolink.filelist (MakeInc.kernel PRE_LTO branch) instead of link.filelist.
++    sources = [filelist] if filelist.is_file() else [root / OBJ / name for name in ('nonltolink.filelist', 'ltolink.filelist')
++                                                     if (root / OBJ / name).is_file()]
++    if not sources:
+         raise SystemExit('No XNU symbol names: run a kernel pass first (it writes link.filelist)')
+     # A pass whose compile failed leaves its filelist naming objects it did not produce; the next pass rebuilds them and its
+     # link sees them, so only the objects that exist are read here.
+-    objects = [line.strip() for line in filelist.read_text().splitlines() if line.strip()]
++    objects = [line.strip() for source in sources for line in source.read_text().splitlines() if line.strip()]
+     names = defined_names([path for path in objects if Path(path).is_file()], global_only)
+     # The link also exports aliases (all-alias.exp: "_real _alias") that no object defines under that name.
+     aliases = root / OBJ / 'all-alias.exp'

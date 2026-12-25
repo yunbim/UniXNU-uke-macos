@@ -1,0 +1,56 @@
+{
+  "name": "UniXNU-uke-macos",
+  "version": "0.1.0",
+  "device": "Xiaomi Pad 7 / POCO Pad X1 (uke, SM7675; target configuration 8 GiB RAM / 128 GiB)",
+  "supported_devices": [
+    "Xiaomi Pad 7 (2410CRP4CC / 2410CRP4CG, codename uke)",
+    "POCO Pad X1 (uke / uke_p / uke_eea_global)"
+  ],
+  "macos_build": "27.3 (26C5035r)",
+  "images": {
+    "boot_uke.img": {
+      "bytes": 2428928,
+      "sha256": "6ca68b0f9dc261969d648af66a81779a5ddcac28fcb23db247fc5883ab1f5fe8",
+      "partition": "boot_a / boot_b",
+      "note": "RELEASE UEFI image without startup diagnostic output"
+    },
+    "vendor_boot_uke.img": {
+      "bytes": 100663296,
+      "sha256": "e378d817c49e3622cfa71e99981dd19de03ab85faade8ff94c315b4ba7e8af2f",
+      "partition": "vendor_boot_a / vendor_boot_b",
+      "note": "96 MiB vendor_boot v4; stock DTB/vbmeta from HyperOS 4.0.5.0 XOZCNXM; quiet kernel args; generic 108 GiB Data seed (default local user uke/uke)"
+    }
+  },
+  "extras": {
+    "UKEButtons.zip": {
+      "bytes": 380373,
+      "sha256": "417212bacdb3f065289a114074470da91ae7658175de560e5901e5b3d8e5cc49"
+    }
+  },
+  "payload_files": {
+    "EFI/UniXNU/Payloads/kernel.macho.0": "dd8788b0a27d536698013746fe7e71e685a2e12ab674104b502b15f16b410160",
+    "EFI/UniXNU/Payloads/kernel.macho.1": "4f2da1a1d2eebf337ad6017aba8c1fd6f7f2d16dc42a4ca9e9eddbc53afec06f",
+    "EFI/UniXNU/Payloads/kernel.macho.adt": "80db7365f9493a6625f21ec31d4ed4f02bd53ae31f3a98392f87cfe3b26e5347",
+    "EFI/UniXNU/Payloads/kernel.macho.crypto-hmac.json": "c8394d3397d5c5f9fa14c196b0b8b37678fbfbb6945d26c05d2b860c21d5b6ae",
+    "EFI/UniXNU/Payloads/kernel.macho.gpuaddon": "ae49a7b3c7124210d6a1e12f2793e8195097cef12b3213b75c42283cd5986b66",
+    "EFI/UniXNU/Payloads/kernel.macho.trustcache": "10472662fc0a5dcf6e6e3c44223ab8b48ccbe002612e5fbe6c77ba6f48e3fae1",
+    "EFI/UniXNU/Payloads/kernel.macho.vroot": "897b5f1442cb54273d2b2d76c2bac2460ef3a4604b6c336e9a039edc65d46bf6",
+    "EFI/UniXNU/Payloads/scratch-data.img": "e91492d6eec1a73b6643cde627f37d2a79e1676f0f6c6cfa4b603ca985008a2f",
+    "EFI/UniXNU/unixnu.toml": "3702eeea4552ba6146dad298ea420579932e0105ccc59521b888894e835810ed"
+  },
+  "cleanup": [
+    "UEFI: RELEASE build without startup diagnostic output",
+    "kernel args: quiet defaults (no -v, -uketextconsole, debug=0x14a)",
+    "menu: macOS 27.3, Restart, Power off (no Tools entry)",
+    "data seed: generic 108 GiB APFS seed with default local user uke/uke and no auto-login",
+    "button-shortcut app: background daemon only; help window opens on manual launch"
+  ],
+  "hardware_retested_after_cleanup": false,
+  "upstream": {
+    "project": "UniXNU",
+    "url": "https://github.com/UniXNU/UniXNU",
+    "documentation": "https://unixnu.com",
+    "uke_board_baseline": "https://github.com/Allenwdk/UniXNU-uke",
+    "core_baseline": "https://github.com/TongHuaQWQ/UniXNU"
+  }
+}
